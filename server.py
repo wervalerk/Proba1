@@ -1,32 +1,15 @@
-#!/usr/bin/env python3
-
-"""
-GEO BOT 3.0
-TXT → DXF + PDF
-
-Python 3.11
-Bothost.ru
-2 CPU / 1 GB RAM
-
-Один основной файл.
-Вычисления выполняются отдельными процессами.
-"""
-
-from __future__ import annotations
-
 import os
+import sys
 
-# Ограничение потоков математических библиотек
-os.environ["OPENBLAS_NUM_THREADS"] = "1"
-os.environ["OMP_NUM_THREADS"] = "1"
-os.environ["MKL_NUM_THREADS"] = "1"
-os.environ["NUMEXPR_NUM_THREADS"] = "1"
-os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
+for key in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS",
+            "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS",
+            "VECLIB_MAXIMUM_THREADS"):
+    os.environ[key] = "1"
+
 os.environ["MPLBACKEND"] = "Agg"
 
 import asyncio
-import collections
-import html
+import csv
 import json
 import logging
 import math
@@ -34,8710 +17,2459 @@ import re
 import shutil
 import smtplib
 import ssl
-import stat
-import sys
+import statistics as stat
 import time
+import uuid
 import zipfile
 
+from collections import Counter, defaultdict
 from datetime import datetime
 from email.message import EmailMessage
-from pathlib import Path
-from uuid import uuid4
+from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse
 
 import psutil
-
 from dotenv import load_dotenv
 
+BASE = Path(__file__).resolve().parent
+load_dotenv(BASE / ".env")
 
-# ============================================================
-# ОСНОВНЫЕ НАСТРОЙКИ
-# ============================================================
+WORK = BASE / "bot_work"
+WORK.mkdir(exist_ok=True)
 
-BASE_DIR = Path(__file__).resolve().parent
+MB = 1024 ** 2
+WORKER = "--worker" in sys.argv
+VERSION = "3.2 Compact"
 
-load_dotenv(BASE_DIR / ".env")
 
-IS_WORKER = "--worker" in sys.argv
+def env(key, default):
+    return int(os.getenv(key) or default)
 
-MB = 1024 * 1024
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
-
-SMTP_HOST = os.getenv("SMTP_HOST", "").strip()
-SMTP_PORT = int(os.getenv("SMTP_PORT", "465"))
-SMTP_USER = os.getenv("SMTP_USER", "").strip()
-SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "").strip()
-
-SMTP_FROM = (
-    os.getenv("SMTP_FROM", "").strip()
-    or SMTP_USER
-)
-
-MAX_BOT_TOKEN = os.getenv(
-    "MAX_BOT_TOKEN", ""
-).strip()
-
-MAX_API = os.getenv(
-    "MAX_API",
-    "https://platform-api.max.ru"
-).rstrip("/")
-
-ALLOWED_USERS = {
-    int(value.strip())
-    for value in os.getenv(
-        "ALLOWED_USERS", ""
-    ).split(",")
-    if value.strip().isdigit()
+TOKEN = os.getenv("BOT_TOKEN", "").strip()
+ADMIN = env("ADMIN_ID", 0)
+ALLOWED = {
+    int(x.strip()) for x in os.getenv("ALLOWED_USERS", "").split(",")
+    if x.strip().isdigit()
 }
 
-WORK_DIR = BASE_DIR / "bot_work"
+RAM = env("TOTAL_RAM_MB", 1024)
+WORK_RAM = env("WORKER_RAM_MB", 450)
+START_RAM = env("START_RAM_MB", 450)
+STOP_RAM = env("STOP_RAM_MB", 800)
+QUEUE = env("MAX_QUEUE", 5)
+TIMEOUT = env("JOB_TIMEOUT", 600)
+WAIT_TIME = env("QUEUE_TIMEOUT", 1200)
 
-WORK_DIR.mkdir(
-    parents=True,
-    exist_ok=True,
-)
+TXT_LIMIT = env("MAX_TXT_MB", 5) * MB
+DXF_LIMIT = min(30, env("MAX_DXF_MB", 30)) * MB
+POINT_LIMIT = env("MAX_POINTS", 20000)
+SEG_LIMIT = env("MAX_SEGMENTS", 150000)
+ENTITY_LIMIT = env("MAX_ENTITIES", 100000)
+FREE_DISK = env("MIN_FREE_DISK_MB", 512)
 
-# Память
-TOTAL_RAM_MB = int(os.getenv("TOTAL_RAM_MB", "1024"))
-WORKER_RAM_MB = int(os.getenv("WORKER_RAM_MB", "450"))
-START_RAM_MB = int(os.getenv("START_RAM_MB", "450"))
-STOP_RAM_MB = int(os.getenv("STOP_RAM_MB", "800"))
+SESSION_LIFE = env("SESSION_DAYS", 7) * 86400
+OUTPUT_LIFE = env("OUTPUT_DAYS", 3) * 86400
 
-# Ограничения
-MAX_TXT_SIZE = int(os.getenv("MAX_TXT_MB", "5")) * MB
-MAX_DXF_SIZE = int(os.getenv("MAX_DXF_MB", "30")) * MB
-MAX_ZIP_SIZE = 19 * MB
+SMTP_HOST = os.getenv("SMTP_HOST", "")
+SMTP_PORT = env("SMTP_PORT", 465)
+SMTP_USER = os.getenv("SMTP_USER", "")
+SMTP_PASS = os.getenv("SMTP_PASSWORD", "")
+SMTP_FROM = os.getenv("SMTP_FROM") or SMTP_USER
 
-MAX_POINTS = int(os.getenv("MAX_POINTS", "20000"))
-MAX_SEGMENTS = int(os.getenv("MAX_SEGMENTS", "150000"))
-MAX_ENTITIES = int(os.getenv("MAX_ENTITIES", "100000"))
-
-MAX_QUEUE = int(os.getenv("MAX_QUEUE", "5"))
-
-JOB_TIMEOUT = int(os.getenv("JOB_TIMEOUT", "600"))
-QUEUE_TIMEOUT = int(os.getenv("QUEUE_TIMEOUT", "1200"))
-
-MIN_FREE_DISK_MB = int(
-    os.getenv("MIN_FREE_DISK_MB", "512")
-)
-
-SESSION_DAYS = int(os.getenv("SESSION_DAYS", "7"))
-OUTPUT_DAYS = int(os.getenv("OUTPUT_DAYS", "3"))
-
-MEMORY_SLOTS = 5
-
-MAX_NESTING = 7
-
-NEAR_M = 5.0
-
-FLAT_TOLERANCE = 0.003
+MAX_TOKEN = os.getenv("MAX_BOT_TOKEN", "")
+MAX_API = os.getenv("MAX_API", "https://platform-api.max.ru").rstrip("/")
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
+log = logging.getLogger("GEO_BOT")
 
-logging.getLogger("httpx").setLevel(logging.WARNING)
+for name in ("httpx", "ezdxf", "matplotlib"):
+    logging.getLogger(name).setLevel(logging.WARNING)
 
-logger = logging.getLogger("GEO_BOT")
-
-
-# ============================================================
-# БИБЛИОТЕКИ TELEGRAM
-# ============================================================
-
-if not IS_WORKER:
-
-    import requests
-
-    from email_validator import (
-        validate_email,
-        EmailNotValidError,
-    )
-
+if not WORKER:
     from telegram import (
-        Update,
-        InlineKeyboardButton,
-        InlineKeyboardMarkup,
+        Update, BotCommand, MenuButtonCommands,
+        InlineKeyboardButton as Button,
+        InlineKeyboardMarkup as Keyboard,
     )
-
-    from telegram.constants import ParseMode
-
-    from telegram.ext import (
-        Application,
-        CallbackQueryHandler,
-        CommandHandler,
-        MessageHandler,
-        filters,
-    )
+    from telegram.ext import Application, TypeHandler
 
 
 # ============================================================
-# НАСТРОЙКИ ПОЛЬЗОВАТЕЛЕЙ
+# КОНФИГУРАЦИЯ
 # ============================================================
 
-DEFAULT_SETTINGS = {
-
-    "swap_xy": True,
-
-    "txt_unit": "m",
-
-    "label": "id",
-
-    "symbol": "cross_circle",
-
-    "point_color": 1,
-
-    "text_color": 3,
-
-    "project_color": 8,
-
-    "avoid_overlap": True,
-
-    "mode3d": True,
-
-    "scale": "auto",
-
-    "cross": 0.7,
-
-    "height": 0.45,
-
-    "precision": 3,
-
-    "zoom": False,
-
+DEFAULT = {
+    "swap_xy": True, "txt_unit": "m", "label": "id",
+    "symbol": "cross_circle", "point_color": 1,
+    "text_color": 3, "project_color": 8,
+    "avoid_overlap": True, "mode3d": True,
+    "scale": "auto", "cross": 0.7, "height": 0.45,
+    "precision": 3, "zoom": False,
 }
 
-UNIT_SCALE = {
-
-    "m": 1.0,
-
-    "mm": 0.001,
-
-    "cm": 0.01,
-
-    "km": 1000.0,
-
-    "ft": 0.3048,
-
-    "in": 0.0254,
-
-    "yd": 0.9144,
-
+UNITS = {
+    "m": 1, "mm": .001, "cm": .01, "km": 1000,
+    "in": .0254, "ft": .3048, "yd": .9144,
 }
 
-DXF_UNITS = {
+DXF_UNITS = {1: "in", 2: "ft", 4: "mm", 5: "cm",
+             6: "m", 7: "km", 10: "yd"}
 
-    1: "in",
-
-    2: "ft",
-
-    4: "mm",
-
-    5: "cm",
-
-    6: "m",
-
-    7: "km",
-
-    10: "yd",
-
+FORMATS = {
+    "ixyz": "№ X Y H", "xyz": "X Y H",
+    "ixy": "№ X Y", "xy": "X Y",
 }
 
-LABEL_NAMES = {
-
-    "id": "Номер",
-
-    "z": "Отметка",
-
-    "both": "Номер + отметка",
-
-    "none": "Без подписей",
-
+COLORS = {
+    1: "Красный", 2: "Жёлтый", 3: "Зелёный",
+    4: "Голубой", 5: "Синий", 6: "Пурпурный",
+    7: "Чёрный/белый", 8: "Серый",
 }
 
-SYMBOL_NAMES = {
+PALETTE = [
+    "", "#e53935", "#cfab00", "#169447", "#00a8b5",
+    "#205aca", "#bd36bd", "#111111", "#888888",
+]
 
-    "cross_circle": "Крест + круг",
-
-    "cross": "Крест",
-
-    "circle": "Круг",
-
-    "dot": "Точка",
-
+OPTIONS = {
+    "label": {
+        "id": "Номер", "z": "Отметка",
+        "both": "Номер + отметка", "none": "Без подписей",
+    },
+    "symbol": {
+        "cross_circle": "Крест + круг", "cross": "Крест",
+        "circle": "Круг", "dot": "Точка",
+    },
+    "point_color": COLORS,
+    "text_color": COLORS,
+    "project_color": COLORS,
+    "precision": {i: str(i) for i in range(5)},
+    "scale": {
+        "auto": "Автоматически", "50": "1:50",
+        "100": "1:100", "200": "1:200",
+        "500": "1:500", "1000": "1:1000",
+    },
 }
 
-COLOR_NAMES = {
-
-    1: "Красный",
-
-    2: "Жёлтый",
-
-    3: "Зелёный",
-
-    4: "Голубой",
-
-    5: "Синий",
-
-    6: "Пурпурный",
-
-    7: "Чёрный/белый",
-
-    8: "Серый",
-
+NAMES = {
+    "label": "🏷 Подписи", "symbol": "✚ Знак",
+    "point_color": "🔴 Точки", "text_color": "🟢 Текст",
+    "project_color": "🎨 Подложка",
+    "precision": "🔢 Точность", "scale": "📏 Размеры",
 }
 
-MPL_COLORS = {
-
-    1: "#e02020",
-
-    2: "#b89b00",
-
-    3: "#168b32",
-
-    4: "#009ba5",
-
-    5: "#2457db",
-
-    6: "#ae259d",
-
-    7: "#111111",
-
-    8: "#808080",
-
-}
-
-SUPPORTED = {
-
-    "LINE",
-
-    "LWPOLYLINE",
-
-    "POLYLINE",
-
-    "ARC",
-
-    "CIRCLE",
-
-    "ELLIPSE",
-
-    "SPLINE",
-
+TOGGLES = {
+    "swap_xy": "🔄 X ↔ Y", "mode3d": "3D",
+    "avoid_overlap": "Разнесение", "zoom": "Область съёмки",
 }
 
 
-# ============================================================
-# РАБОТА С ФАЙЛАМИ
-# ============================================================
-
-def user_dir(uid):
-
-    folder = WORK_DIR / f"user_{uid}"
-
-    for name in (
-
-        "in",
-
-        "out",
-
-        "temp",
-
-        "underlays",
-
-    ):
-
-        (folder / name).mkdir(
-            parents=True,
-            exist_ok=True,
-        )
-
-    return folder
+class GeoError(Exception):
+    pass
 
 
-def safe_name(name, ext):
-
-    name = Path(name or "file").stem
-
-    name = re.sub(
-
-        r"[^A-Za-z0-9А-Яа-яЁё_.-]+",
-
-        "_",
-
-        name,
-
-    )
-
-    name = name.strip("._")[:60]
-
-    return (name or "file") + ext
+def unique():
+    return uuid.uuid4().hex[:10]
 
 
-def read_json(path, default):
+def root(uid):
+    p = WORK / f"user_{int(uid)}"
+    for name in ("in", "out", "temp", "underlays"):
+        (p / name).mkdir(parents=True, exist_ok=True)
+    return p
 
+
+def read(path, default=None):
     try:
-
-        return json.loads(
-            Path(path).read_text("utf-8")
-        )
-
+        with Path(path).open(encoding="utf-8") as f:
+            return json.load(f)
     except (OSError, ValueError, TypeError):
-
         return default
 
 
-def write_json(path, value):
-
+def write(path, data):
     path = Path(path)
-
-    temp = path.with_name(
-
-        path.name + "." + uuid4().hex + ".tmp"
-
-    )
-
+    tmp = path.with_name(path.name + "." + unique() + ".tmp")
     try:
-
-        with temp.open("w", encoding="utf-8") as file:
-
-            json.dump(
-
-                value,
-
-                file,
-
-                ensure_ascii=False,
-
-                allow_nan=False,
-
-            )
-
-        os.replace(temp, path)
-
+        with tmp.open("w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False,
+                      allow_nan=False, separators=(",", ":"))
+        os.replace(tmp, path)
     finally:
+        tmp.unlink(missing_ok=True)
 
-        temp.unlink(missing_ok=True)
 
+def exists(s, value):
+    if not value:
+        return False
+    try:
+        p = Path(value).resolve()
+        return p.is_relative_to(root(s["uid"]).resolve()) and p.is_file()
+    except (OSError, TypeError, ValueError):
+        return False
 
-def h(value):
 
-    return html.escape(str(value))
+def settings(uid):
+    data = read(root(uid) / "settings.json", {})
+    result = DEFAULT.copy()
 
-
-def load_settings(uid):
-
-    cfg = DEFAULT_SETTINGS.copy()
-
-    saved = read_json(
-
-        user_dir(uid) / "settings.json",
-
-        {},
-
-    )
-
-    if isinstance(saved, dict):
-
-        cfg.update(saved)
-
-    return cfg
-
-
-def save_settings(s):
-
-    write_json(
-
-        user_dir(s["uid"]) / "settings.json",
-
-        s["settings"],
-
-    )
-
-
-def new_session(uid):
-
-    return {
-
-        "uid": uid,
-
-        "settings": load_settings(uid),
-
-        "screen": "main",
-
-        "rev": uuid4().hex[:8],
-
-        "shift": [0.0, 0.0],
-
-        "angle": 0.0,
-
-        "dxf_unit": None,
-
-        "updated": time.time(),
-
-    }
-
-
-def load_session(uid):
-
-    data = read_json(
-
-        user_dir(uid) / "session.json",
-
-        {},
-
-    )
-
-    if not data or not isinstance(data, dict):
-
-        return new_session(uid)
-
-    if (
-        time.time() - data.get("updated", 0)
-        > SESSION_DAYS * 86400
-    ):
-
-        return new_session(uid)
-
-    cfg = DEFAULT_SETTINGS.copy()
-
-    cfg.update(data.get("settings", {}))
-
-    data["settings"] = cfg
-
-    data["uid"] = uid
-
-    return data
-
-
-def save_session(s):
-
-    s["updated"] = time.time()
-
-    write_json(
-
-        user_dir(s["uid"]) / "session.json",
-
-        s,
-
-    )
-
-
-def has_points(s):
-
-    value = s.get("points_path")
-
-    return bool(
-        value and Path(value).is_file()
-    )
-
-
-def has_underlay(s):
-
-    value = s.get("underlay_path")
-
-    return bool(
-        value and Path(value).is_file()
-    )
-
-
-def invalidate(s):
-
-    for name in (
-
-        "last_dxf",
-
-        "last_pdf",
-
-        "report",
-
-        "email_target",
-
-    ):
-
-        s.pop(name, None)
-
-
-def remove_underlay(s):
-
-    for key in (
-
-        "underlay_path",
-
-        "underlay_name",
-
-        "report",
-
-    ):
-
-        s.pop(key, None)
-
-    s["dxf_unit"] = None
-
-    s["shift"] = [0.0, 0.0]
-
-    s["angle"] = 0.0
-
-    invalidate(s)
-
-
-# ============================================================
-# ПАМЯТЬ ПОДЛОЖЕК
-# ============================================================
-
-def load_memory(uid):
-
-    raw = read_json(
-
-        user_dir(uid) / "memory.json",
-
-        {},
-
-    )
-
-    result = {}
-
-    if not isinstance(raw, dict):
-
-        return result
-
-    for key, item in raw.items():
-
-        try:
-
-            slot = int(key)
-
-            if not 1 <= slot <= MEMORY_SLOTS:
-
+    if isinstance(data, dict):
+        for k, v in data.items():
+            if k not in DEFAULT:
                 continue
-
-            if Path(item["file"]).is_file():
-
-                result[slot] = item
-
-        except (ValueError, KeyError, TypeError):
-
-            continue
+            if k in OPTIONS and v not in OPTIONS[k]:
+                if not (k == "scale" and v == "custom"):
+                    continue
+            if k == "txt_unit" and v not in UNITS:
+                continue
+            if k in TOGGLES and not isinstance(v, bool):
+                continue
+            if k in ("height", "cross"):
+                if not isinstance(v, (int, float)) or not .001 <= v <= 100:
+                    continue
+            result[k] = v
 
     return result
 
 
-def save_memory(uid, memory):
-
-    write_json(
-
-        user_dir(uid) / "memory.json",
-
-        {str(k): v for k, v in memory.items()},
-
-    )
-
-
-# ============================================================
-# КОНТРОЛЬ ПАМЯТИ
-# ============================================================
-
-def read_number(path):
-
-    try:
-
-        value = Path(path).read_text().strip()
-
-        if value == "max":
-
-            return None
-
-        return int(value)
-
-    except (OSError, ValueError):
-
-        return None
-
-
-def process_memory(pid):
-
-    try:
-
-        return (
-
-            psutil.Process(pid).memory_info().rss / MB
-
-        )
-
-    except (
-
-        psutil.NoSuchProcess,
-
-        psutil.AccessDenied,
-
-    ):
-
-        return 0.0
-
-
-def tree_memory(pid):
-
-    total = 0
-
-    try:
-
-        root = psutil.Process(pid)
-
-        processes = [root] + root.children(
-            recursive=True
-        )
-
-        for process in processes:
-
-            try:
-
-                total += process.memory_info().rss
-
-            except (
-
-                psutil.NoSuchProcess,
-
-                psutil.AccessDenied,
-
-            ):
-
-                pass
-
-    except (
-
-        psutil.NoSuchProcess,
-
-        psutil.AccessDenied,
-
-    ):
-
-        pass
-
-    return total / MB
-
-
-def cgroup_folders():
-
-    folders = []
-
-    try:
-
-        text = Path(
-            "/proc/self/cgroup"
-        ).read_text()
-
-        for line in text.splitlines():
-
-            if line.startswith("0::"):
-
-                relative = line.split(
-                    "::", 1
-                )[1].lstrip("/")
-
-                folders.append(
-                    Path("/sys/fs/cgroup") / relative
-                )
-
-    except OSError:
-
-        pass
-
-    folders.append(
-        Path("/sys/fs/cgroup")
-    )
-
-    return folders
-
-
-def memory_info():
-
-    used = None
-
-    maximum = TOTAL_RAM_MB
-
-    source = "Процессы текущего бота"
-
-    for folder in cgroup_folders():
-
-        current = read_number(
-            folder / "memory.current"
-        )
-
-        limit = read_number(
-            folder / "memory.max"
-        )
-
-        if (
-
-            current is not None
-
-            and limit is not None
-
-            and 0 < limit <= TOTAL_RAM_MB * MB * 2
-
-        ):
-
-            used = current / MB
-
-            maximum = min(
-                maximum,
-                limit / MB,
-            )
-
-            source = "Контейнер хостинга"
-
-            break
-
-    if used is None:
-
-        used = tree_memory(
-            os.getpid()
-        )
-
+def fresh(uid):
     return {
-
-        "used": round(used, 1),
-
-        "limit": round(maximum, 1),
-
-        "main": round(
-            process_memory(os.getpid()),
-            1,
-        ),
-
-        "source": source,
-
-        "disk": round(
-            shutil.disk_usage(WORK_DIR).free / MB,
-            1,
-        ),
-
+        "uid": uid, "settings": settings(uid), "screen": "main",
+        "rev": unique(), "shift": [0., 0.], "angle": 0.,
+        "dxf_unit": "m", "updated": time.time(),
     }
 
 
-# ============================================================
-# ПРОФИЛИ ОБРАБОТКИ
-# ============================================================
+def session(uid):
+    s = read(root(uid) / "session.json")
+    if (not isinstance(s, dict) or s.get("uid") != uid
+            or time.time() - s.get("updated", 0) > SESSION_LIFE):
+        return fresh(uid)
 
-def processing_profile(s):
+    s["settings"] = settings(uid)
+    s.setdefault("shift", [0., 0.])
+    s.setdefault("angle", 0.)
+    s.setdefault("dxf_unit", "m")
+    s.setdefault("rev", unique())
+    return s
 
-    size = 0
 
-    if has_underlay(s):
+def save(s, prefs=False):
+    p = root(s["uid"])
+    s["updated"] = time.time()
+    if prefs:
+        write(p / "settings.json", s["settings"])
+    write(p / "session.json", s)
 
-        size = Path(
-            s["underlay_path"]
-        ).stat().st_size / MB
 
-    if size > 15:
+def invalidate(s, coordinates=False):
+    for k in ("last_dxf", "last_pdf", "report",
+              "pending_control", "email_target", "max_target"):
+        s.pop(k, None)
+    if coordinates:
+        s.pop("stats", None)
 
-        return {
 
-            "name": "Экономичный",
-
-            "dpi": 85,
-
-            "labels": 300,
-
-            "cs_points": 750,
-
-        }
-
-    if size > 5:
-
-        return {
-
-            "name": "Средний",
-
-            "dpi": 100,
-
-            "labels": 600,
-
-            "cs_points": 1500,
-
-        }
-
+def slots(s):
+    data = read(root(s["uid"]) / "memory.json", {})
+    if not isinstance(data, dict):
+        return {}
     return {
-
-        "name": "Обычный",
-
-        "dpi": 120,
-
-        "labels": 1200,
-
-        "cs_points": 2500,
-
+        str(k): v for k, v in data.items()
+        if str(k) in ("1", "2", "3", "4", "5")
+        and isinstance(v, dict) and exists(s, v.get("file"))
     }
 
 
+def outputs(s):
+    return [Path(s[k]) for k in ("last_dxf", "last_pdf")
+            if exists(s, s.get(k))]
+
+
 # ============================================================
-# ПАРСИНГ TXT
+# TXT
 # ============================================================
 
-def decode_bytes(data):
-
-    if data.startswith(
-        (b"\xff\xfe", b"\xfe\xff")
-    ):
-
+def decode(data):
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
         return data.decode("utf-16")
 
-    if data.startswith(b"\xef\xbb\xbf"):
-
-        return data.decode("utf-8-sig")
-
-    if b"\x00" in data:
-
-        if data[1::2].count(0) > len(data) // 5:
-
-            return data.decode("utf-16-le")
-
-        if data[::2].count(0) > len(data) // 5:
-
-            return data.decode("utf-16-be")
-
-    for encoding in ("utf-8", "cp1251"):
-
-        try:
-
+    sample = data[:2048]
+    for offset, encoding in ((1, "utf-16-le"), (0, "utf-16-be")):
+        part = sample[offset::2]
+        if part and part.count(0) > len(part) * .3:
             return data.decode(encoding)
 
+    for encoding in ("utf-8-sig", "cp1251"):
+        try:
+            return data.decode(encoding)
         except UnicodeDecodeError:
-
             pass
 
-    raise ValueError(
-        "Не удалось определить кодировку TXT."
-    )
+    raise GeoError("Не удалось определить кодировку TXT.")
 
 
 def split_line(line):
+    line = line.strip(" \r\n").lstrip("\ufeff")
 
-    line = line.strip()
+    if not line or line.startswith(("#", "//")) or len(line) > 2048:
+        return []
 
+    sep = None
     if ";" in line:
-
-        parts = line.split(";")
-
+        sep = ";"
     elif "\t" in line:
+        sep = "\t"
+    elif "," in line:
+        if (not re.search(r"\s", line)
+                or re.search(r",\s+", line)
+                or ("." in line and line.count(",") >= 2)):
+            sep = ","
 
-        parts = line.split("\t")
+    try:
+        parts = (next(csv.reader([line], delimiter=sep,
+                                 skipinitialspace=True))
+                 if sep else line.split())
+    except (csv.Error, StopIteration):
+        return []
 
-    elif re.search(r",\s+", line):
+    parts = [v.strip().strip('"').strip() for v in parts]
 
-        parts = re.split(r",\s*", line)
+    # Пустые столбцы после координат удаляются.
+    # Внутренние пустые координаты не сдвигаются.
+    while parts and not parts[-1]:
+        parts.pop()
 
-    elif re.search(r"\s", line):
+    return parts
 
-        parts = re.split(r"\s+", line)
 
-    else:
+def num(value):
+    x = float(str(value).strip().replace("−", "-").replace(",", "."))
+    if not math.isfinite(x) or abs(x) > 1e9:
+        raise ValueError
+    return x
 
-        parts = line.split(",")
+
+def numbers(text):
+    try:
+        return [num(x) for x in re.split(r"[;\s]+", text.strip()) if x]
+    except ValueError:
+        raise GeoError("Введите числа через пробел.")
+
+
+def rows(path):
+    path = Path(path)
+    if not path.is_file() or path.stat().st_size > TXT_LIMIT:
+        raise GeoError("TXT отсутствует или превышает допустимый размер.")
+
+    text = decode(path.read_bytes())
+    for i, line in enumerate(text.splitlines(), 1):
+        if line.strip() and not line.lstrip().startswith(("#", "//")):
+            yield i, split_line(line)
+
+
+def point(parts, fmt, index):
+    offset = int(fmt.startswith("i"))
+    has_z = fmt.endswith("z")
+
+    if len(parts) < 2 + offset + int(has_z):
+        raise ValueError
+
+    pid = parts[0] if offset else str(index)
+
+    if not pid or len(pid) > 60 or any(ord(c) < 32 for c in pid):
+        raise ValueError
 
     return [
-
-        part.strip().strip('"')
-
-        for part in parts
-
+        pid, num(parts[offset]), num(parts[offset + 1]),
+        num(parts[offset + 2]) if has_z else None,
     ]
 
 
-def number(value):
+def detect(path):
+    counts = Counter()
+    samples = []
 
-    result = float(
+    for i, parts in rows(path):
+        if i > 1000:
+            break
 
-        str(value).strip().replace(",", ".")
-
-    )
-
-    if not math.isfinite(result):
-
-        raise ValueError(
-            "Некорректное число."
-        )
-
-    if abs(result) > 1_000_000_000:
-
-        raise ValueError(
-            "Слишком большое значение."
-        )
-
-    return result
-
-
-def input_numbers(text, counts):
-
-    parts = re.split(
-        r"[\s;]+",
-        text.strip(),
-    )
-
-    if len(parts) not in counts:
-
-        raise ValueError(
-            "Неверное количество чисел."
-        )
-
-    return [number(p) for p in parts]
-
-
-def source_rows(path):
-
-    path = Path(path)
-
-    if path.stat().st_size > MAX_TXT_SIZE:
-
-        raise ValueError(
-            "TXT превышает допустимый размер."
-        )
-
-    text = decode_bytes(
-        path.read_bytes()
-    )
-
-    for index, raw in enumerate(
-
-        text.splitlines(),
-
-        start=1,
-
-    ):
-
-        if index > MAX_POINTS * 5:
-
-            raise ValueError(
-                "Слишком много строк в TXT."
-            )
-
-        line = raw.strip()
-
-        if not line:
-
+        if len(parts) < 2:
             continue
 
-        if line.startswith(("#", "//")):
+        candidates = (
+            ("ixyz", "xyz", "ixy") if len(parts) >= 4
+            else ("xyz", "ixy") if len(parts) == 3
+            else ("xy",)
+        )
 
-            continue
-
-        if len(line) > 2048:
-
-            raise ValueError(
-                f"Слишком длинная строка №{index}."
-            )
-
-        yield index, split_line(line)
-
-
-def detect_format(path):
-
-    counts = collections.Counter()
-
-    sample = []
-
-    rows = 0
-
-    string_ids = 0
-
-    for _, parts in source_rows(path):
-
-        rows += 1
-
-        if len(parts) not in (2, 3, 4):
-
-            continue
-
-        try:
-
-            number(parts[-1])
-
-            number(parts[-2])
-
-        except ValueError:
-
-            continue
-
-        counts[len(parts)] += 1
-
-        if len(parts) == 3:
-
+        for fmt in candidates:
             try:
-
-                number(parts[0])
-
+                point(parts, fmt, 1)
+                key = "three" if fmt == "xyz" and len(parts) == 3 else fmt
+                counts[key] += 1
+                if len(samples) < 3:
+                    samples.append(" | ".join(parts[:6])[:150])
+                break
             except ValueError:
-
-                string_ids += 1
-
-        if len(sample) < 5:
-
-            sample.append(
-                " | ".join(parts)[:160]
-            )
-
-    if not counts:
-
-        raise ValueError(
-            "В файле не обнаружены координаты."
-        )
-
-    columns = counts.most_common(1)[0][0]
-
-    if columns == 2:
-
-        suggestion = "X Y"
-
-    elif columns == 4:
-
-        suggestion = "№ X Y H"
-
-    elif string_ids > counts[3] / 2:
-
-        suggestion = "№ X Y"
-
-    else:
-
-        suggestion = "№ X Y или X Y H"
-
-    return {
-
-        "rows": rows,
-
-        "sample": sample,
-
-        "suggestion": suggestion,
-
-    }
-
-
-def parse_points(path, mode):
-
-    formats = {
-
-        "xy": 2,
-
-        "xyz": 3,
-
-        "ixy": 3,
-
-        "ixyz": 4,
-
-    }
-
-    if mode not in formats:
-
-        raise ValueError(
-            "Не выбран формат TXT."
-        )
-
-    points = []
-
-    skipped = []
-
-    for index, parts in source_rows(path):
-
-        if len(parts) != formats[mode]:
-
-            skipped.append(index)
-
-            continue
-
-        try:
-
-            if mode.startswith("i"):
-
-                pid = parts[0]
-
-                values = parts[1:]
-
-                if (
-
-                    not pid
-
-                    or len(pid) > 60
-
-                    or any(ord(c) < 32 for c in pid)
-
-                ):
-
-                    raise ValueError
-
-            else:
-
-                pid = str(len(points) + 1)
-
-                values = parts
-
-            x = number(values[0])
-
-            y = number(values[1])
-
-            z = (
-
-                number(values[2])
-
-                if len(values) == 3
-
-                else 0.0
-
-            )
-
-            points.append(
-                [pid, x, y, z]
-            )
-
-        except (ValueError, IndexError):
-
-            skipped.append(index)
-
-            continue
-
-        if len(points) > MAX_POINTS:
-
-            raise ValueError(
-                f"Допускается не более {MAX_POINTS} точек."
-            )
-
-    if not points:
-
-        raise ValueError(
-            "В выбранном формате не найдено точек."
-        )
-
-    return points, skipped
-
-
-def effective_points(s, raw=None):
-
-    if raw is None:
-
-        raw = read_json(
-
-            s["points_path"],
-
-            [],
-
-        )
-
-    if not raw:
-
-        raise ValueError(
-            "Массив точек недоступен."
-        )
-
-    cfg = s["settings"]
-
-    scale = UNIT_SCALE[
-        cfg["txt_unit"]
-    ]
-
-    points = []
-
-    for pid, x, y, z in raw:
-
-        if cfg["swap_xy"]:
-
-            x, y = y, x
-
-        points.append(
-
-            (
-
-                str(pid),
-
-                x * scale,
-
-                y * scale,
-
-                z * scale,
-
-            )
-
-        )
-
-    return points
-
-
-def point_statistics(points):
-
-    import statistics
-
-    ids = collections.Counter(
-        p[0] for p in points
-    )
-
-    xy = collections.Counter(
-
-        (round(p[1], 6), round(p[2], 6))
-
-        for p in points
-
-    )
-
-    duplicates = [
-
-        key
-
-        for key, count in ids.items()
-
-        if count > 1
-
-    ]
-
-    repeated_xy = sum(
-
-        count - 1
-
-        for count in xy.values()
-
-        if count > 1
-
-    )
-
-    xs = [p[1] for p in points]
-
-    ys = [p[2] for p in points]
-
-    zs = [p[3] for p in points]
-
-    outliers = []
-
-    if len(points) >= 8:
-
-        cx = statistics.median(xs)
-
-        cy = statistics.median(ys)
-
-        distances = [
-
-            math.hypot(x - cx, y - cy)
-
-            for _, x, y, _ in points
-
-        ]
-
-        q1, _, q3 = statistics.quantiles(
-
-            distances,
-
-            n=4,
-
-            method="inclusive",
-
-        )
-
-        threshold = q3 + max(
-
-            10.0,
-
-            8 * (q3 - q1),
-
-        )
-
-        outliers = [
-
-            points[i][0]
-
-            for i, d in enumerate(distances)
-
-            if d > threshold
-
-        ]
-
-    return {
-
-        "count": len(points),
-
-        "sample": points[:6],
-
-        "duplicate_ids": duplicates[:10],
-
-        "duplicate_count": len(duplicates),
-
-        "repeated_xy": repeated_xy,
-
-        "outliers": outliers[:10],
-
-        "outlier_count": len(outliers),
-
-        "xmin": min(xs),
-
-        "xmax": max(xs),
-
-        "ymin": min(ys),
-
-        "ymax": max(ys),
-
-        "zmin": min(zs),
-
-        "zmax": max(zs),
-
-    }
-
-
-# ============================================================
-# РАЗМЕРЫ УСЛОВНЫХ ОБОЗНАЧЕНИЙ
-# ============================================================
-
-def calculate_sizes(points, cfg):
-
-    mode = cfg["scale"]
-
-    if mode == "manual":
-
-        return cfg["cross"], cfg["height"]
-
-    if mode != "auto":
-
-        scale = int(mode)
-
-        return (
-
-            4.0 * scale / 1000,
-
-            2.5 * scale / 1000,
-
-        )
-
-    if len(points) < 2:
-
-        return 0.7, 0.45
-
-    import numpy as np
-
-    from shapely import (
-
-        STRtree,
-
-        points as make_points,
-
-    )
-
-    coords = np.asarray(
-
-        list({
-
-            (x, y)
-
-            for _, x, y, _ in points
-
-        }),
-
-        dtype=float,
-
-    )
-
-    if len(coords) < 2:
-
-        return 0.7, 0.45
-
-    geometries = make_points(coords)
-
-    tree = STRtree(geometries)
-
-    step = max(
-        1,
-        math.ceil(len(coords) / 2000),
-    )
-
-    _, distances = tree.query_nearest(
-
-        geometries[::step],
-
-        exclusive=True,
-
-        all_matches=False,
-
-        return_distance=True,
-
-    )
-
-    distances = distances[
-        distances > 0.01
-    ]
-
-    if not len(distances):
-
-        return 0.7, 0.45
-
-    d = float(
-        np.percentile(distances, 20)
-    )
-
-    cross = max(
-        0.20,
-        min(2.0, d * 0.28),
-    )
-
-    height = max(
-        0.12,
-        min(1.25, d * 0.17),
-    )
-
-    return round(cross, 3), round(height, 3)
-
-
-# ============================================================
-# ЧТЕНИЕ И ПРЕОБРАЗОВАНИЕ DXF
-# ============================================================
-
-def inspect_dxf(path):
-
-    import ezdxf
-
-    path = Path(path)
-
-    if path.stat().st_size > MAX_DXF_SIZE:
-
-        raise ValueError(
-            "Подложка превышает допустимый размер."
-        )
-
-    doc = ezdxf.readfile(str(path))
-
-    code = int(
-
-        doc.header.get("$INSUNITS", 0) or 0
-
-    )
-
-    return {
-
-        "unit": DXF_UNITS.get(code),
-
-        "raw_unit": code,
-
-        "entities": len(doc.modelspace()),
-
-    }
-
-
-def walk_entities(entities, counter, depth=0):
-
-    if depth > MAX_NESTING:
-
-        raise ValueError(
-            "Слишком глубокая вложенность блоков DXF."
-        )
-
-    for entity in entities:
-
-        counter[0] += 1
-
-        if counter[0] > MAX_ENTITIES:
-
-            raise ValueError(
-                "Превышен лимит объектов DXF."
-            )
-
-        kind = entity.dxftype()
-
-        if kind == "INSERT":
-
-            if entity.mcount > 1:
-
-                for insert in entity.multi_insert():
-
-                    yield from walk_entities(
-
-                        insert.virtual_entities(),
-
-                        counter,
-
-                        depth + 1,
-
-                    )
-
-            else:
-
-                yield from walk_entities(
-
-                    entity.virtual_entities(),
-
-                    counter,
-
-                    depth + 1,
-
-                )
-
-        elif kind in SUPPORTED:
-
-            yield entity
-
-        else:
-
-            counter[1] += 1
-
-
-def transformation(s):
-
-    from ezdxf.math import Matrix44
-
-    unit = s.get("dxf_unit")
-
-    if unit not in UNIT_SCALE:
-
-        raise ValueError(
-            "Выберите единицы DXF."
-        )
-
-    k = UNIT_SCALE[unit]
-
-    angle = math.radians(
-        s.get("angle", 0.0)
-    )
-
-    dx, dy = s.get(
-        "shift",
-        [0.0, 0.0],
-    )
-
-    return Matrix44.chain(
-
-        Matrix44.scale(k, k, k),
-
-        Matrix44.z_rotate(angle),
-
-        Matrix44.translate(dx, dy, 0.0),
-
-    )
-
-
-def read_geometry(s):
-
-    import ezdxf
-    import numpy as np
-
-    from ezdxf.path import make_path
-
-    path = Path(s["underlay_path"])
-
-    if path.stat().st_size > MAX_DXF_SIZE:
-
-        raise ValueError(
-            "Слишком большой DXF."
-        )
-
-    doc = ezdxf.readfile(str(path))
-
-    matrix = transformation(s)
-
-    counter = [0, 0]
-
-    segments = 0
-
-    skipped = 0
-
-    paths = []
-
-    for entity in walk_entities(
-
-        doc.modelspace(),
-
-        counter,
-
-    ):
-
-        try:
-
-            clone = entity.copy()
-
-            clone.transform(matrix)
-
-            geometry = make_path(clone)
-
-            vertices = []
-
-            for vertex in geometry.flattening(
-
-                distance=FLAT_TOLERANCE
-
-            ):
-
-                if not all(
-
-                    math.isfinite(v)
-
-                    for v in (
-
-                        vertex.x,
-
-                        vertex.y,
-
-                        vertex.z,
-
-                    )
-
-                ):
-
-                    raise ArithmeticError
-
-                vertices.append(
-
-                    (
-
-                        vertex.x,
-
-                        vertex.y,
-
-                    )
-
-                )
-
-                if (
-
-                    segments
-
-                    + len(vertices) - 1
-
-                    > MAX_SEGMENTS
-
-                ):
-
-                    raise OverflowError
-
-            if len(vertices) < 2:
-
-                skipped += 1
-
                 continue
 
-            if geometry.is_closed:
+        if sum(counts.values()) >= 100:
+            break
 
-                if vertices[0] != vertices[-1]:
+    if not counts:
+        raise GeoError("Координаты не обнаружены. Проверьте формат TXT.")
 
-                    vertices.append(
-                        vertices[0]
-                    )
+    return {"format": counts.most_common(1)[0][0], "samples": samples}
 
-            segments += len(vertices) - 1
 
-            if segments > MAX_SEGMENTS:
+def parse(s):
+    pts, bad = [], []
+    skipped = extras = 0
+    fmt = s["format"]
+    required = {"xy": 2, "xyz": 3, "ixy": 3, "ixyz": 4}[fmt]
 
-                raise OverflowError
-
-            paths.append(
-
-                np.asarray(
-
-                    vertices,
-
-                    dtype=np.float64,
-
-                )
-
-            )
-
-        except OverflowError:
-
-            raise ValueError(
-
-                f"Подложка содержит более "
-
-                f"{MAX_SEGMENTS} сегментов."
-
-            )
-
-        except MemoryError:
-
-            raise
-
-        except Exception:
-
+    for i, parts in rows(s["txt_path"]):
+        try:
+            pts.append(point(parts, fmt, len(pts) + 1))
+        except ValueError:
             skipped += 1
+            if len(bad) < 10:
+                bad.append(i)
+            continue
 
-    if not paths:
+        extras += int(len(parts) > required)
 
-        raise ValueError(
-            "Не найдена поддерживаемая геометрия DXF."
-        )
+        if len(pts) > POINT_LIMIT:
+            raise GeoError(f"Максимум {POINT_LIMIT} точек.")
+
+    if not pts:
+        raise GeoError("Нет координат выбранного формата.")
+
+    path = root(s["uid"]) / "in" / f"points_{unique()}.json"
+    write(path, pts)
 
     return {
-
-        "paths": paths,
-
-        "segments": segments,
-
-        "skipped": skipped,
-
-        "unsupported": counter[1],
-
+        "points_path": str(path), "count": len(pts),
+        "skipped": skipped, "skipped_rows": bad, "extras": extras,
     }
+
+
+def points(s):
+    raw = read(s.get("points_path"), [])
+    if not raw:
+        raise GeoError("Сначала загрузите TXT.")
+
+    st = s["settings"]
+    factor = UNITS[st["txt_unit"]]
+
+    for p in raw:
+        if st["swap_xy"]:
+            p[1], p[2] = p[2], p[1]
+        p[1] *= factor
+        p[2] *= factor
+        if p[3] is not None:
+            p[3] *= factor
+
+    return raw
+
+
+def statistics(pts):
+    xs = [p[1] for p in pts]
+    ys = [p[2] for p in pts]
+    zs = [p[3] for p in pts if p[3] is not None]
+    out = []
+
+    if len(pts) >= 8:
+        cx, cy = stat.median(xs), stat.median(ys)
+        ds = [math.hypot(x - cx, y - cy) for _, x, y, z in pts]
+        q1, _, q3 = stat.quantiles(ds, n=4, method="inclusive")
+        limit = q3 + max(10., 8 * (q3 - q1))
+        out = [p[0] for p, d in zip(pts, ds) if d > limit]
+
+    return {
+        "n": len(pts), "x": [min(xs), max(xs)],
+        "y": [min(ys), max(ys)],
+        "z": [min(zs), max(zs)] if zs else None,
+        "ids": len(pts) - len({p[0] for p in pts}),
+        "xy": len(pts) - len({(round(p[1], 6), round(p[2], 6))
+                            for p in pts}),
+        "out": len(out), "out_ids": out[:10],
+    }
+
+
+# ============================================================
+# ПОДЛОЖКА
+# ============================================================
+
+def unzip(s):
+    source = Path(s["zip_path"])
+    dest = root(s["uid"]) / "in" / f"project_{unique()}.dxf"
+
+    try:
+        with zipfile.ZipFile(source) as archive:
+            items = archive.infolist()
+            files = [v for v in items if not v.is_dir()]
+
+            if len(items) > 20 or len(files) != 1:
+                raise GeoError("ZIP должен содержать один DXF.")
+
+            item = files[0]
+            name = PurePosixPath(item.filename.replace("\\", "/"))
+
+            if (name.is_absolute() or ".." in name.parts
+                    or ":" in str(name) or name.suffix.lower() != ".dxf"
+                    or item.flag_bits & 1
+                    or ((item.external_attr >> 16) & 0o170000) == 0o120000
+                    or item.compress_type not in (0, 8)
+                    or item.file_size > DXF_LIMIT):
+                raise GeoError("Недопустимый DXF или формат ZIP.")
+
+            total = 0
+            with archive.open(item) as src, dest.open("wb") as dst:
+                while chunk := src.read(256 * 1024):
+                    total += len(chunk)
+                    if total > DXF_LIMIT:
+                        raise GeoError("DXF превышает допустимый размер.")
+                    dst.write(chunk)
+
+        return {"underlay_path": str(dest), "underlay_name": name.name}
+
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
+    finally:
+        source.unlink(missing_ok=True)
+
+
+def inspect(s):
+    import ezdxf
+
+    p = Path(s["underlay_path"])
+    if p.stat().st_size > DXF_LIMIT:
+        raise GeoError("Превышен размер DXF.")
+
+    doc = ezdxf.readfile(p)
+    n = len(doc.modelspace())
+
+    if n > ENTITY_LIMIT:
+        raise GeoError("Превышен лимит объектов DXF.")
+
+    unit = DXF_UNITS.get(int(doc.header.get("$INSUNITS", 0)))
+    return {"dxf_unit": unit or "m", "known": bool(unit), "entities": n}
+
+
+SUPPORTED = {
+    "LINE", "LWPOLYLINE", "POLYLINE", "ARC",
+    "CIRCLE", "ELLIPSE", "SPLINE",
+}
+
+
+def entities(items, info, depth=0):
+    if depth > 7:
+        raise GeoError("Слишком сложная вложенность блоков.")
+
+    for e in items:
+        info["entities"] += 1
+
+        if info["entities"] > ENTITY_LIMIT:
+            raise GeoError("Слишком много объектов в подложке.")
+
+        kind = e.dxftype()
+
+        if kind == "INSERT":
+            try:
+                refs = e.multi_insert() if e.mcount > 1 else (e,)
+                for ref in refs:
+                    yield from entities(ref.virtual_entities(), info, depth + 1)
+            except GeoError:
+                raise
+            except Exception:
+                info["skipped"] += 1
+
+        elif kind in SUPPORTED:
+            yield e
+        else:
+            info["unsupported"] += 1
+
+
+def geometry(s, target=None):
+    import ezdxf
+    import numpy as np
+    from ezdxf.math import Matrix44
+    from ezdxf.path import make_path
+
+    lines = []
+    info = dict(entities=0, segments=0, skipped=0, unsupported=0, fallback=0)
+    path = s.get("underlay_path")
+
+    if not path:
+        return lines, info
+
+    if not exists(s, path):
+        raise GeoError("Файл подложки не найден.")
+
+    st = s["settings"]
+    doc = ezdxf.readfile(path)
+    k = UNITS.get(s.get("dxf_unit"), 1)
+    dx, dy = s["shift"]
+
+    matrix = Matrix44.chain(
+        Matrix44.scale(k, k, k),
+        Matrix44.z_rotate(math.radians(s["angle"])),
+        Matrix44.translate(dx, dy, 0),
+    )
+
+    attrs = {"layer": "PROJ", "color": st["project_color"]}
+
+    for entity in entities(doc.modelspace(), info):
+        try:
+            e = entity.copy()
+            e.transform(matrix)
+
+            vertices = []
+            for v in make_path(e).flattening(distance=.003, segments=4):
+                xyz = (v.x, v.y, v.z)
+                if not all(math.isfinite(n) and abs(n) < 1e10 for n in xyz):
+                    raise ValueError
+
+                vertices.append(xyz)
+                if info["segments"] + len(vertices) - 1 > SEG_LIMIT:
+                    raise GeoError(f"Превышен лимит {SEG_LIMIT} сегментов.")
+
+            if len(vertices) < 2:
+                continue
+
+            info["segments"] += len(vertices) - 1
+
+            if target is None:
+                lines.append(np.asarray(vertices, dtype=float)[:, :2].copy())
+                continue
+
+            e.dxf.layer = "PROJ"
+            e.dxf.color = st["project_color"]
+            e.dxf.linetype = "BYLAYER"
+
+            if e.dxf.hasattr("true_color"):
+                e.dxf.discard("true_color")
+
+            if st["mode3d"] or all(abs(v[2]) < 1e-9 for v in vertices):
+                try:
+                    target.add_foreign_entity(e, copy=True)
+                    continue
+                except Exception:
+                    pass
+
+            if st["mode3d"]:
+                target.add_polyline3d(vertices, dxfattribs=attrs)
+            else:
+                target.add_lwpolyline(
+                    [(v[0], v[1]) for v in vertices], dxfattribs=attrs
+                )
+
+            info["fallback"] += 1
+
+        except GeoError:
+            raise
+        except Exception:
+            info["skipped"] += 1
+
+    if not info["segments"]:
+        raise GeoError("Нет поддерживаемой геометрии DXF.")
+
+    return lines, info
+
+
+def profile(s):
+    p = s.get("underlay_path")
+    size = Path(p).stat().st_size / MB if p and Path(p).is_file() else 0
+
+    if size > 15:
+        return "Экономичный", 85, 300, 750
+    if size > 5:
+        return "Средний", 100, 600, 1500
+
+    return "Обычный", 120, 1200, 2500
 
 
 # ============================================================
 # ПРОВЕРКА СОВМЕЩЕНИЯ
 # ============================================================
 
-def check_coordinates(points, geom, limit):
+def control(v):
+    if len(v) not in (4, 8):
+        raise GeoError("Введите 4 или 8 чисел.")
+
+    x, y, a, b = v[:4]
+
+    if len(v) == 4:
+        return {"shift": [a - x, b - y], "angle": 0., "residual": 0.}
+
+    X, Y, A, B = v[4:]
+    d1, d2 = math.hypot(X - x, Y - y), math.hypot(A - a, B - b)
+
+    if min(d1, d2) < 1e-8:
+        raise GeoError("Контрольные точки совпадают.")
+
+    angle = math.atan2(B - b, A - a) - math.atan2(Y - y, X - x)
+    c, t = math.cos(angle), math.sin(angle)
+    px, py = (x + X) / 2, (y + Y) / 2
+
+    return {
+        "angle": math.degrees(angle),
+        "shift": [(a + A) / 2 - px * c + py * t,
+                  (b + B) / 2 - px * t - py * c],
+        "residual": abs(d1 - d2) / 2,
+    }
+
+
+def check(s):
+    import numpy as np
+    import shapely
+    from shapely.strtree import STRtree
+
+    pts = points(s)
+    lines, info = geometry(s)
+
+    if not lines:
+        raise GeoError("Загрузите подложку.")
+
+    shapes = [shapely.LineString(line) for line in lines]
+    del lines
+
+    tree = STRtree(shapes)
+    xy = np.array([[p[1], p[2]] for p in pts])
+    sample = xy[::max(1, math.ceil(len(pts) / profile(s)[3]))]
+
+    def distances(data):
+        query = shapely.points(data)
+        indices = tree.nearest(query)
+        return shapely.distance(query, tree.geometries.take(indices))
+
+    d = distances(sample)
+    reverse = distances(sample[:, ::-1])
+    median = float(np.median(d))
+    swapped = float(np.median(reverse))
+
+    x1, y1, x2, y2 = shapely.total_bounds(shapes)
+    center = (xy.min(axis=0) + xy.max(axis=0)) / 2
+
+    bins = np.searchsorted([.1, .5, 1., 5.], d, side="left")
+
+    return {
+        **info, "median": median, "swapped": swapped,
+        "minimum": float(d.min()), "maximum": float(d.max()),
+        "average": float(d.mean()), "p90": float(np.percentile(d, 90)),
+        "checked": len(d), "bins": np.bincount(bins, minlength=5).tolist(),
+        "suggest_swap": swapped < median and (swapped <= 5 or swapped * 3 < median),
+        "delta": [
+            float(s["shift"][0] + center[0] - (x1 + x2) / 2),
+            float(s["shift"][1] + center[1] - (y1 + y2) / 2),
+        ],
+    }
+
+
+# ============================================================
+# РАЗМЕРЫ И ПОДПИСИ
+# ============================================================
+
+def sizes(pts, st):
+    scale = st["scale"]
+
+    if scale == "custom":
+        return st["cross"], st["height"]
+
+    if scale != "auto":
+        return float(scale) * .004, float(scale) * .0025
+
+    if len(pts) < 2:
+        return .7, .45
 
     import numpy as np
+    import shapely
+    from shapely.strtree import STRtree
 
-    from shapely import (
+    coords = np.array([[p[1], p[2]] for p in pts])
+    objects = shapely.points(coords)
+    tree = STRtree(objects)
 
-        LineString,
-
-        STRtree,
-
-        points as make_points,
-
+    _, distances = tree.query_nearest(
+        objects[::max(1, math.ceil(len(pts) / 2000))],
+        exclusive=True, all_matches=False, return_distance=True,
     )
 
-    lines = [
+    distances = distances[distances > .01]
 
-        LineString(path)
+    if not len(distances):
+        return .7, .45
 
-        for path in geom["paths"]
+    d = float(np.percentile(distances, 20))
+    return max(.2, min(2., d * .28)), max(.12, min(1.25, d * .17))
 
-        if len(path) >= 2
 
-    ]
-
-    tree = STRtree(lines)
-
-    coords = np.asarray(
-
-        [(p[1], p[2]) for p in points],
-
-        dtype=np.float64,
-
-    )
-
-    step = max(
-
-        1,
-
-        math.ceil(len(coords) / limit),
-
-    )
-
-    sample = coords[::step]
-
-    def distances(arr):
-
-        _, d = tree.query_nearest(
-
-            make_points(arr),
-
-            all_matches=False,
-
-            return_distance=True,
-
-        )
-
-        return d
-
-    direct = distances(sample)
-
-    swapped = distances(sample[:, ::-1])
-
-    if not len(direct):
-
-        raise ValueError(
-            "Не удалось определить расстояния."
-        )
-
-    median = float(np.median(direct))
-
-    swap_median = float(np.median(swapped))
-
-    bounds = np.asarray(
-
-        [line.bounds for line in lines]
-
-    )
-
-    cx = float(
-
-        (coords[:, 0].min() + coords[:, 0].max()) / 2
-
-    )
-
-    cy = float(
-
-        (coords[:, 1].min() + coords[:, 1].max()) / 2
-
-    )
-
-    dx = float(
-
-        (bounds[:, 0].min() + bounds[:, 2].max()) / 2
-
-    )
-
-    dy = float(
-
-        (bounds[:, 1].min() + bounds[:, 3].max()) / 2
-
-    )
-
-    return {
-
-        "median": median,
-
-        "swapped": swap_median,
-
-        "minimum": float(direct.min()),
-
-        "maximum": float(direct.max()),
-
-        "average": float(direct.mean()),
-
-        "p90": float(np.percentile(direct, 90)),
-
-        "checked": len(direct),
-
-        "segments": geom["segments"],
-
-        "skipped": geom["skipped"],
-
-        "unsupported": geom["unsupported"],
-
-        "delta_center": [cx - dx, cy - dy],
-
-        "ok": median <= NEAR_M,
-
-        "suggest_swap": (
-
-            median > NEAR_M
-
-            and swap_median < median
-
-            and (
-
-                swap_median <= NEAR_M
-
-                or swap_median * 3 <= median
-
-            )
-
-        ),
-
-        "bins": [
-
-            int(np.sum(direct <= 0.1)),
-
-            int(np.sum(
-
-                (direct > 0.1)
-
-                & (direct <= 0.5)
-
-            )),
-
-            int(np.sum(
-
-                (direct > 0.5)
-
-                & (direct <= 1.0)
-
-            )),
-
-            int(np.sum(
-
-                (direct > 1.0)
-
-                & (direct <= 5.0)
-
-            )),
-
-            int(np.sum(direct > 5.0)),
-
-        ],
-
-    }
-
-
-# ============================================================
-# СОВМЕЩЕНИЕ ПО КОНТРОЛЬНЫМ ТОЧКАМ
-# ============================================================
-
-def control_transform(values):
-
-    if len(values) == 4:
-
-        x1, y1, x2, y2 = values
-
-        return {
-
-            "angle": 0.0,
-
-            "shift": [
-
-                x2 - x1,
-
-                y2 - y1,
-
-            ],
-
-            "residual": 0.0,
-
-        }
-
-    if len(values) != 8:
-
-        raise ValueError(
-            "Необходимо 4 или 8 чисел."
-        )
-
-    ax, ay, bx, by, cx, cy, dx, dy = values
-
-    source_length = math.hypot(
-
-        cx - ax,
-
-        cy - ay,
-
-    )
-
-    target_length = math.hypot(
-
-        dx - bx,
-
-        dy - by,
-
-    )
-
-    if min(source_length, target_length) < 0.001:
-
-        raise ValueError(
-            "Контрольные точки слишком близко."
-        )
-
-    angle = (
-
-        math.atan2(dy - by, dx - bx)
-
-        - math.atan2(cy - ay, cx - ax)
-
-    )
-
-    c = math.cos(angle)
-
-    sn = math.sin(angle)
-
-    sx = (ax + cx) / 2
-
-    sy = (ay + cy) / 2
-
-    tx = (bx + dx) / 2
-
-    ty = (by + dy) / 2
-
-    shift_x = tx - (sx * c - sy * sn)
-
-    shift_y = ty - (sx * sn + sy * c)
-
-    return {
-
-        "angle": math.degrees(angle),
-
-        "shift": [shift_x, shift_y],
-
-        "residual": abs(
-
-            source_length - target_length
-
-        ) / 2,
-
-    }
-
-
-# ============================================================
-# АВТОМАТИЧЕСКАЯ РАССТАНОВКА ПОДПИСЕЙ
-# ============================================================
-
-class LabelGrid:
-
-    def __init__(self, cell):
-
-        self.cell = max(cell, 0.001)
-
-        self.grid = collections.defaultdict(list)
-
-    def keys(self, box):
-
-        x1, y1, x2, y2 = box
-
-        a = math.floor(x1 / self.cell)
-
-        b = math.floor(x2 / self.cell)
-
-        c = math.floor(y1 / self.cell)
-
-        d = math.floor(y2 / self.cell)
-
-        for i in range(a, b + 1):
-
-            for j in range(c, d + 1):
-
-                yield i, j
-
-    def insert(self, box):
-
-        for key in self.keys(box):
-
-            self.grid[key].append(box)
-
-    def overlaps(self, box):
-
-        x1, y1, x2, y2 = box
-
-        for key in self.keys(box):
-
-            for a, b, c, d in self.grid.get(key, ()):
-
-                if (
-
-                    x1 < c
-
-                    and x2 > a
-
-                    and y1 < d
-
-                    and y2 > b
-
-                ):
-
-                    return True
-
-        return False
-
-
-def place_labels(points, cfg, cross, height):
-
-    mode = cfg["label"]
-
-    if mode == "none":
-
+def labels(pts, st, cross, height):
+    if st["label"] == "none":
         return [], 0
 
-    grid = LabelGrid(
-
-        max(height * 6, cross * 2)
-
-    )
-
+    grid = defaultdict(list)
+    cell = max(height * 5, cross)
     radius = cross / 2
+    gap = radius + height * .35
+    result, unresolved = [], 0
 
-    avoid = cfg["avoid_overlap"]
+    def keys(box):
+        a, b, c, d = box
+        for i in range(math.floor(a / cell), math.floor(c / cell) + 1):
+            for j in range(math.floor(b / cell), math.floor(d / cell) + 1):
+                yield i, j
 
-    if avoid:
+    def add(box):
+        for key in keys(box):
+            grid[key].append(box)
 
-        for _, x, y, _ in points:
+    def busy(box):
+        a, b, c, d = box
+        for key in keys(box):
+            for x, y, X, Y in grid.get(key, ()):
+                if a < X and c > x and b < Y and d > y:
+                    return True
+        return False
 
-            grid.insert(
+    if st["avoid_overlap"]:
+        for _, x, y, z in pts:
+            add((x - radius, y - radius, x + radius, y + radius))
 
-                (
+    for pid, x, y, z in pts:
+        htext = "" if z is None else f"{z:.{st['precision']}f}"
+        text = {
+            "id": pid, "z": htext, "both": f"{pid}  {htext}".strip()
+        }[st["label"]]
 
-                    x - radius,
+        if not text:
+            continue
 
-                    y - radius,
-
-                    x + radius,
-
-                    y + radius,
-
-                )
-
-            )
-
-    result = []
-
-    unresolved = 0
-
-    precision = cfg["precision"]
-
-    for pid, x, y, z in points:
-
-        if mode == "id":
-
-            lines = [str(pid)]
-
-        elif mode == "z":
-
-            lines = [f"{z:.{precision}f}"]
-
-        else:
-
-            lines = [
-
-                str(pid),
-
-                f"{z:.{precision}f}",
-
-            ]
-
-        width = max(
-
-            height,
-
-            max(len(t) for t in lines)
-
-            * height * 0.82,
-
+        w = max(height, len(text) * height * .72)
+        h = height * 1.3
+        candidates = (
+            (x + gap, y + gap), (x + gap, y - gap - h),
+            (x - gap - w, y + gap), (x - gap - w, y - gap - h),
+            (x - w / 2, y + gap), (x - w / 2, y - gap - h),
+            (x + gap, y - h / 2), (x - gap - w, y - h / 2),
         )
 
-        total_h = height * (
+        tx, ty = candidates[0]
 
-            1 + 1.35 * (len(lines) - 1)
+        if st["avoid_overlap"]:
+            for a, b in candidates:
+                if not busy((a, b, a + w, b + h)):
+                    tx, ty = a, b
+                    break
+            else:
+                unresolved += 1
 
-        )
+            add((tx, ty, tx + w, ty + h))
 
-        gap = radius + height * 0.3
-
-        candidates = [
-
-            (x + gap, y + gap),
-
-            (x - gap - width, y + gap),
-
-            (x + gap, y - gap - total_h),
-
-            (x - gap - width, y - gap - total_h),
-
-            (x - width / 2, y + gap),
-
-            (x - width / 2, y - gap - total_h),
-
-            (x + gap, y - total_h / 2),
-
-            (x - gap - width, y - total_h / 2),
-
-        ]
-
-        chosen = None
-
-        for tx, ty in candidates:
-
-            box = (
-
-                tx,
-
-                ty,
-
-                tx + width,
-
-                ty + total_h,
-
-            )
-
-            if not avoid or not grid.overlaps(box):
-
-                chosen = (tx, ty, box)
-
-                break
-
-        if chosen is None:
-
-            unresolved += 1
-
-            tx, ty = candidates[0]
-
-            chosen = (
-
-                tx,
-
-                ty,
-
-                (tx, ty, tx + width, ty + total_h),
-
-            )
-
-        tx, ty, box = chosen
-
-        if avoid:
-
-            grid.insert(box)
-
-        for index, text in enumerate(lines):
-
-            yy = ty + (
-
-                len(lines) - index - 1
-
-            ) * height * 1.35
-
-            result.append(
-
-                (text, tx, yy, z)
-
-            )
+        result.append((tx, ty, z, text))
 
     return result, unresolved
 
 
+def drawing_data(s):
+    pts, st = points(s), s["settings"]
+    cross, height = sizes(pts, st)
+    texts, unresolved = labels(pts, st, cross, height)
+    return pts, st, cross, height, texts, unresolved
+
+
 # ============================================================
-# ПРЕДПРОСМОТР PNG
+# ПРЕВЬЮ
 # ============================================================
 
-def create_preview(
-
-    path,
-
-    points,
-
-    cfg,
-
-    geom,
-
-    labels,
-
-    cross,
-
-    height,
-
-    profile,
-
-):
-
-    import numpy as np
-
+def preview(s):
     import matplotlib.pyplot as plt
-
     from matplotlib.collections import LineCollection
 
-    dpi = profile["dpi"]
+    pts, st, cross, height, texts, overlaps = drawing_data(s)
+    lines, info = geometry(s)
+    mode, dpi, limit, _ = profile(s)
 
-    fig, ax = plt.subplots(
-
-        figsize=(11, 8.5),
-
-        dpi=dpi,
-
-    )
+    path = root(s["uid"]) / "temp" / f"view_{unique()}.png"
+    fig, ax = plt.subplots(figsize=(11, 8))
 
     try:
+        xs, ys = [p[1] for p in pts], [p[2] for p in pts]
+        ax.update_datalim(list(zip(xs, ys)))
 
-        xy = np.asarray(
-
-            [(p[1], p[2]) for p in points],
-
-            dtype=np.float64,
-
-        )
-
-        point_color = MPL_COLORS[cfg["point_color"]]
-
-        text_color = MPL_COLORS[cfg["text_color"]]
-
-        project_color = MPL_COLORS[cfg["project_color"]]
-
-        xmin = float(xy[:, 0].min())
-
-        xmax = float(xy[:, 0].max())
-
-        ymin = float(xy[:, 1].min())
-
-        ymax = float(xy[:, 1].max())
-
-        if geom:
-
-            paths = geom["paths"]
-
-            ax.add_collection(
-
-                LineCollection(
-
-                    paths,
-
-                    colors=project_color,
-
-                    linewidths=0.55,
-
-                    zorder=1,
-
-                )
-
+        if lines:
+            collection = LineCollection(
+                lines, colors=PALETTE[st["project_color"]], linewidths=.55
             )
+            ax.add_collection(collection, autolim=not st["zoom"])
 
-            if not cfg["zoom"]:
+        x1, y1, x2, y2 = ax.dataLim.extents
+        margin = max((x2 - x1) * .05, (y2 - y1) * .05,
+                     cross * 2, height * 5, .5)
 
-                for p in paths:
-
-                    xmin = min(
-                        xmin,
-                        float(p[:, 0].min()),
-                    )
-
-                    xmax = max(
-                        xmax,
-                        float(p[:, 0].max()),
-                    )
-
-                    ymin = min(
-                        ymin,
-                        float(p[:, 1].min()),
-                    )
-
-                    ymax = max(
-                        ymax,
-                        float(p[:, 1].max()),
-                    )
-
-        span = max(
-
-            xmax - xmin,
-
-            ymax - ymin,
-
-            cross * 8,
-
-            height * 12,
-
-            1.0,
-
-        )
-
-        margin = max(
-
-            span * 0.08,
-
-            cross * 2,
-
-            height * 5,
-
-        )
-
-        ax.set_xlim(
-
-            xmin - margin,
-
-            xmax + margin,
-
-        )
-
-        ax.set_ylim(
-
-            ymin - margin,
-
-            ymax + margin,
-
-        )
-
-        ax.set_aspect(
-            "equal",
-            adjustable="box",
-        )
-
-        ax.grid(
-
-            True,
-
-            linestyle="--",
-
-            alpha=0.25,
-
-        )
-
-        ax.ticklabel_format(
-
-            style="plain",
-
-            useOffset=False,
-
-        )
-
-        ax.set_title(
-
-            f"Точек: {len(points)} | "
-
-            f"Крест: {cross:.3f} м | "
-
-            f"Текст: {height:.3f} м",
-
-            fontsize=10,
-
-        )
+        ax.set_xlim(x1 - margin, x2 + margin)
+        ax.set_ylim(y1 - margin, y2 + margin)
+        ax.set_aspect("equal")
+        ax.grid(True, alpha=.2)
+        ax.ticklabel_format(useOffset=False, style="plain")
+        ax.set(xlabel="X, м", ylabel="Y, м",
+               title=f"GEO BOT — {len(pts)} точек")
 
         fig.tight_layout()
-
         fig.canvas.draw()
 
-        pixels_per_m = (
+        transform = ax.transData.transform
+        size = abs(transform((cross, 0))[0] - transform((0, 0))[0])
+        size = max(1., size * 72 / fig.dpi)
 
-            ax.bbox.height
+        symbol = st["symbol"]
+        color = PALETTE[st["point_color"]]
 
-            / (ax.get_ylim()[1] - ax.get_ylim()[0])
+        if "cross" in symbol:
+            ax.scatter(xs, ys, marker="+", s=size ** 2,
+                       color=color, linewidths=.8)
 
-        )
+        if "circle" in symbol:
+            ax.scatter(xs, ys, marker="o", s=(size * .65) ** 2,
+                       facecolors="none", edgecolors=color, linewidths=.65)
 
-        symbol = cfg["symbol"]
+        if symbol == "dot":
+            ax.scatter(xs, ys, color=color, s=3)
 
-        if symbol in ("cross", "cross_circle"):
+        font = size * height / cross
+        drawn = 0
 
-            offsets_x = np.array(
+        if font >= 1.5:
+            for x, y, z, text in texts[:limit]:
+                ax.text(x, y, text, fontsize=min(font, 40),
+                        color=PALETTE[st["text_color"]], clip_on=True)
+                drawn += 1
 
-                [
-
-                    [-cross / 2, 0],
-
-                    [cross / 2, 0],
-
-                ]
-
-            )
-
-            offsets_y = np.array(
-
-                [
-
-                    [0, -cross / 2],
-
-                    [0, cross / 2],
-
-                ]
-
-            )
-
-            for offset in (offsets_x, offsets_y):
-
-                segments = (
-
-                    xy[:, None, :]
-
-                    + offset[None, :, :]
-
-                )
-
-                ax.add_collection(
-
-                    LineCollection(
-
-                        segments,
-
-                        colors=point_color,
-
-                        linewidths=0.9,
-
-                        zorder=3,
-
-                    )
-
-                )
-
-        if symbol in (
-
-            "circle",
-
-            "cross_circle",
-
-            "dot",
-
-        ):
-
-            diameter = {
-
-                "circle": cross,
-
-                "cross_circle": cross * 0.26,
-
-                "dot": cross * 0.16,
-
-            }[symbol]
-
-            marker_size = max(
-
-                0.7,
-
-                diameter * pixels_per_m * 72 / dpi,
-
-            )
-
-            ax.scatter(
-
-                xy[:, 0],
-
-                xy[:, 1],
-
-                s=marker_size ** 2,
-
-                facecolors=(
-
-                    point_color
-
-                    if symbol == "dot"
-
-                    else "none"
-
-                ),
-
-                edgecolors=point_color,
-
-                linewidths=0.7,
-
-                zorder=4,
-
-            )
-
-        font_size = (
-
-            height
-
-            * pixels_per_m
-
-            * 72
-
-            / dpi
-
-            / 0.75
-
-        )
-
-        label_step = max(
-
-            1,
-
-            math.ceil(
-
-                len(labels) / profile["labels"]
-
-            ),
-
-        )
-
-        if font_size >= 1.5:
-
-            for text, x, y, _ in labels[::label_step]:
-
-                ax.text(
-
-                    x,
-
-                    y,
-
-                    text,
-
-                    fontsize=font_size,
-
-                    color=text_color,
-
-                    ha="left",
-
-                    va="bottom",
-
-                    clip_on=True,
-
-                    parse_math=False,
-
-                    zorder=5,
-
-                )
-
-        fig.savefig(
-
-            str(path),
-
-            dpi=dpi,
-
-            facecolor="white",
-
-        )
+        fig.savefig(path, dpi=dpi, facecolor="white")
 
     finally:
-
         plt.close(fig)
 
-
-# ============================================================
-# СОЗДАНИЕ DXF
-# ============================================================
-
-def add_underlay_to_dxf(msp, s):
-
-    import ezdxf
-
-    from ezdxf.path import make_path
-
-    cfg = s["settings"]
-
-    source = ezdxf.readfile(
-        s["underlay_path"]
-    )
-
-    matrix = transformation(s)
-
-    counter = [0, 0]
-
-    skipped = 0
-
-    fallback = 0
-
-    total_segments = 0
-
-    for entity in walk_entities(
-
-        source.modelspace(),
-
-        counter,
-
-    ):
-
-        try:
-
-            clone = entity.copy()
-
-            clone.transform(matrix)
-
-            clone.dxf.layer = "PROJ"
-
-            clone.dxf.color = 256
-
-            clone.dxf.linetype = "BYLAYER"
-
-            if clone.dxf.hasattr("true_color"):
-
-                clone.dxf.discard("true_color")
-
-            if cfg["mode3d"]:
-
-                try:
-
-                    msp.add_foreign_entity(
-
-                        clone,
-
-                        copy=True,
-
-                    )
-
-                    continue
-
-                except Exception:
-
-                    pass
-
-            geometry = make_path(clone)
-
-            vertices = []
-
-            for v in geometry.flattening(
-
-                distance=FLAT_TOLERANCE
-
-            ):
-
-                vertices.append(
-
-                    (v.x, v.y, v.z)
-
-                )
-
-                if (
-
-                    total_segments + len(vertices)
-
-                    > MAX_SEGMENTS
-
-                ):
-
-                    raise OverflowError
-
-            if len(vertices) < 2:
-
-                skipped += 1
-
-                continue
-
-            total_segments += len(vertices) - 1
-
-            closed = bool(geometry.is_closed)
-
-            if (
-
-                closed
-
-                and len(vertices) > 2
-
-                and math.dist(
-
-                    vertices[0],
-
-                    vertices[-1],
-
-                ) < 1e-9
-
-            ):
-
-                vertices.pop()
-
-            if (
-
-                not cfg["mode3d"]
-
-                and all(
-
-                    abs(v[2]) < 1e-9
-
-                    for v in vertices
-
-                )
-
-            ):
-
-                try:
-
-                    msp.add_foreign_entity(
-
-                        clone,
-
-                        copy=True,
-
-                    )
-
-                    continue
-
-                except Exception:
-
-                    pass
-
-            fallback += 1
-
-            if cfg["mode3d"]:
-
-                msp.add_polyline3d(
-
-                    vertices,
-
-                    close=closed,
-
-                    dxfattribs={
-
-                        "layer": "PROJ",
-
-                    },
-
-                )
-
-            else:
-
-                msp.add_lwpolyline(
-
-                    [(x, y) for x, y, _ in vertices],
-
-                    close=closed,
-
-                    dxfattribs={
-
-                        "layer": "PROJ",
-
-                    },
-
-                )
-
-        except OverflowError:
-
-            raise ValueError(
-                "Превышен лимит геометрии DXF."
-            )
-
-        except MemoryError:
-
-            raise
-
-        except Exception:
-
-            skipped += 1
-
     return {
-
-        "skipped": skipped,
-
-        "unsupported": counter[1],
-
-        "fallback": fallback,
-
+        **info, "path": str(path), "mode": mode, "drawn": drawn,
+        "cross": cross, "height": height, "overlaps": overlaps,
     }
 
 
-def create_dxf(
+# ============================================================
+# DXF И PDF
+# ============================================================
 
-    path,
-
-    s,
-
-    points,
-
-    labels,
-
-    cross,
-
-    height,
-
-):
-
+def create_dxf(s):
     import ezdxf
 
-    from ezdxf import units
-
-    cfg = s["settings"]
-
+    pts, st, cross, height, texts, overlaps = drawing_data(s)
     doc = ezdxf.new("R2010")
-
-    doc.units = units.M
-
     doc.header["$INSUNITS"] = 6
 
+    for layer, key in (("PROJ", "project_color"), ("POINTS", "point_color"),
+                       ("TEXT", "text_color")):
+        doc.layers.add(layer, color=st[key])
+
     msp = doc.modelspace()
+    _, info = geometry(s, msp)
 
-    layers = {
+    block = doc.blocks.new("POINT_WITH_ID")
+    r = cross / 2
+    attrs = {"layer": "0", "color": 0}
+    symbol = st["symbol"]
 
-        "PROJ": cfg["project_color"],
+    if "cross" in symbol:
+        block.add_line((-r, 0), (r, 0), dxfattribs=attrs)
+        block.add_line((0, -r), (0, r), dxfattribs=attrs)
 
-        "POINTS": cfg["point_color"],
-
-        "TEXT": cfg["text_color"],
-
-    }
-
-    for name, color in layers.items():
-
-        doc.layers.add(
-
-            name,
-
-            color=color,
-
-        )
-
-    info = {
-
-        "skipped": 0,
-
-        "unsupported": 0,
-
-        "fallback": 0,
-
-    }
-
-    if has_underlay(s):
-
-        info = add_underlay_to_dxf(
-
-            msp,
-
-            s,
-
-        )
-
-    block = doc.blocks.new(
-
-        name="POINT_WITH_ID"
-
-    )
-
-    symbol = cfg["symbol"]
-
-    half = cross / 2
-
-    attrs = {
-
-        "layer": "POINTS",
-
-    }
-
-    if symbol in ("cross", "cross_circle"):
-
-        block.add_line(
-
-            (-half, 0),
-
-            (half, 0),
-
-            dxfattribs=attrs,
-
-        )
-
-        block.add_line(
-
-            (0, -half),
-
-            (0, half),
-
-            dxfattribs=attrs,
-
-        )
-
-    if symbol in ("circle", "cross_circle"):
-
-        radius = (
-
-            half
-
-            if symbol == "circle"
-
-            else cross * 0.13
-
-        )
-
-        block.add_circle(
-
-            (0, 0),
-
-            radius=radius,
-
-            dxfattribs=attrs,
-
-        )
+    if "circle" in symbol:
+        block.add_circle((0, 0), r * .65, dxfattribs=attrs)
 
     if symbol == "dot":
+        block.add_point((0, 0), dxfattribs=attrs)
 
-        radius = cross * 0.08
+    def elevation(z):
+        return z if st["mode3d"] and z is not None else 0.
 
-        for i in range(12):
+    for pid, x, y, z in pts:
+        pos = (x, y, elevation(z))
 
-            a = math.tau * i / 12
-
-            b = math.tau * (i + 1) / 12
-
-            block.add_solid(
-
-                [
-
-                    (0, 0),
-
-                    (
-
-                        radius * math.cos(a),
-
-                        radius * math.sin(a),
-
-                    ),
-
-                    (
-
-                        radius * math.cos(b),
-
-                        radius * math.sin(b),
-
-                    ),
-
-                ],
-
-                dxfattribs=attrs,
-
-            )
-
-    for tag in ("ID", "H"):
-
-        block.add_attdef(
-
-            tag=tag,
-
-            insert=(0, 0),
-
-            dxfattribs={
-
-                "layer": "TEXT",
-
-                "height": height,
-
-                "flags": 1,
-
-            },
-
+        ref = msp.add_blockref(
+            "POINT_WITH_ID", pos,
+            dxfattribs={"layer": "POINTS", "color": st["point_color"]},
         )
 
-    for pid, x, y, z in points:
+        for tag, value in (("ID", pid), ("H", "" if z is None else f"{z:.6f}")):
+            ref.add_attrib(tag, value, insert=pos,
+                           dxfattribs={"flags": 1, "height": height,
+                                       "layer": "POINTS"})
 
-        insertion_z = (
-
-            z if cfg["mode3d"]
-
-            else 0.0
-
-        )
-
-        reference = msp.add_blockref(
-
-            "POINT_WITH_ID",
-
-            (x, y, insertion_z),
-
-            dxfattribs={
-
-                "layer": "POINTS",
-
-            },
-
-        )
-
-        reference.add_auto_attribs(
-
-            {
-
-                "ID": str(pid),
-
-                "H": f"{z:.6f}",
-
-            }
-
-        )
-
-    for text, x, y, z in labels:
-
-        insertion_z = (
-
-            z if cfg["mode3d"]
-
-            else 0.0
-
-        )
-
+    for x, y, z, text in texts:
         msp.add_text(
+            text, dxfattribs={"height": height, "layer": "TEXT",
+                             "color": st["text_color"]},
+        ).set_placement((x, y, elevation(z)))
 
-            str(text),
-
-            dxfattribs={
-
-                "layer": "TEXT",
-
-                "insert": (x, y, insertion_z),
-
-                "height": height,
-
-            },
-
-        )
-
-    doc.saveas(str(path))
-
-    return info
-
-
-# ============================================================
-# СОЗДАНИЕ PDF
-# ============================================================
-
-def create_pdf(dxf, pdf):
-
-    import ezdxf
-
-    import matplotlib.pyplot as plt
-
-    from ezdxf.addons.drawing import (
-        matplotlib as ezdxf_mpl
-    )
+    name = f"points_{datetime.now():%Y%m%d_%H%M%S}_{unique()[:4]}.dxf"
+    p = root(s["uid"])
+    tmp, dest = p / "temp" / name, p / "out" / name
 
     try:
+        doc.saveas(tmp)
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
 
-        doc = ezdxf.readfile(str(dxf))
+    return {
+        **info, "last_dxf": str(dest), "overlaps": overlaps,
+        "cross": cross, "height": height,
+    }
 
-        ezdxf_mpl.qsave(
 
-            doc.modelspace(),
+def create_pdf(s):
+    import ezdxf
+    import matplotlib.pyplot as plt
+    from ezdxf.addons.drawing import matplotlib as drawing
 
-            str(pdf),
+    if not exists(s, s.get("last_dxf")):
+        raise GeoError("Сначала создайте DXF.")
 
-            dpi=150,
+    source = Path(s["last_dxf"])
+    dest = source.with_suffix(".pdf")
+    tmp = root(s["uid"]) / "temp" / dest.name
 
-            bg="#FFFFFF",
+    try:
+        doc = ezdxf.readfile(source)
+        drawing.qsave(doc.modelspace(), str(tmp),
+                      dpi=150, bg="#FFFFFF", fg="#000000")
 
-            fg="#000000",
+        if not tmp.is_file() or not tmp.stat().st_size:
+            raise GeoError("PDF не сформирован.")
 
-        )
-
-        return (
-
-            pdf.is_file()
-
-            and pdf.stat().st_size > 0
-
-        )
+        os.replace(tmp, dest)
 
     finally:
-
         plt.close("all")
+        tmp.unlink(missing_ok=True)
+
+    return {"last_pdf": str(dest)}
 
 
 # ============================================================
-# ZIP-АРХИВЫ
+# EMAIL И MAX
 # ============================================================
 
-def extract_zip(archive, folder):
+def email_send(s):
+    files = outputs(s)
 
-    archive = Path(archive)
+    if not SMTP_HOST or not SMTP_FROM:
+        raise GeoError("Email не настроен.")
+    if not files:
+        raise GeoError("Нет готовых файлов.")
+    if sum(p.stat().st_size for p in files) > 18 * MB:
+        raise GeoError("Размер вложений превышает 18 МБ.")
 
-    folder = Path(folder)
+    msg = EmailMessage()
+    msg["From"], msg["To"] = SMTP_FROM, s["email_target"]
+    msg["Subject"] = "GEO BOT — результаты обработки"
+    msg.set_content("Во вложении результаты обработки геодезических точек.")
 
-    if archive.stat().st_size > MAX_ZIP_SIZE:
-
-        raise ValueError(
-            "ZIP превышает 19 МБ."
+    for p in files:
+        msg.add_attachment(
+            p.read_bytes(), maintype="application",
+            subtype="pdf" if p.suffix == ".pdf" else "octet-stream",
+            filename=p.name,
         )
 
-    if not zipfile.is_zipfile(archive):
-
-        raise ValueError(
-            "Некорректный ZIP."
-        )
-
-    output = None
-
-    try:
-
-        with zipfile.ZipFile(archive) as z:
-
-            entries = z.infolist()
-
-            if len(entries) > 20:
-
-                raise ValueError(
-                    "Слишком много объектов в ZIP."
-                )
-
-            files = [
-
-                item
-
-                for item in entries
-
-                if not item.is_dir()
-
-            ]
-
-            if len(files) != 1:
-
-                raise ValueError(
-                    "В ZIP должен быть один DXF."
-                )
-
-            item = files[0]
-
-            name = item.filename.replace(
-                "\\", "/"
-            )
-
-            if (
-
-                name.startswith("/")
-
-                or ".." in name.split("/")
-
-                or ":" in name
-
-            ):
-
-                raise ValueError(
-                    "Недопустимый путь в ZIP."
-                )
-
-            if not name.lower().endswith(".dxf"):
-
-                raise ValueError(
-                    "Внутри ZIP должен быть DXF."
-                )
-
-            if item.flag_bits & 1:
-
-                raise ValueError(
-                    "ZIP с паролем не поддерживается."
-                )
-
-            if stat.S_ISLNK(
-                item.external_attr >> 16
-            ):
-
-                raise ValueError(
-                    "Ссылки в ZIP запрещены."
-                )
-
-            if item.compress_type not in (
-
-                zipfile.ZIP_STORED,
-
-                zipfile.ZIP_DEFLATED,
-
-            ):
-
-                raise ValueError(
-                    "Используйте обычное ZIP-сжатие."
-                )
-
-            if not 0 < item.file_size <= MAX_DXF_SIZE:
-
-                raise ValueError(
-                    "Распакованный DXF превышает 30 МБ."
-                )
-
-            output = folder / (
-
-                uuid4().hex[:10]
-
-                + "_"
-
-                + safe_name(name, ".dxf")
-
-            )
-
-            total = 0
-
-            with z.open(item) as src:
-
-                with output.open("xb") as dst:
-
-                    while True:
-
-                        data = src.read(256 * 1024)
-
-                        if not data:
-
-                            break
-
-                        total += len(data)
-
-                        if total > MAX_DXF_SIZE:
-
-                            raise ValueError(
-                                "Превышен лимит распаковки."
-                            )
-
-                        dst.write(data)
-
-            if total != item.file_size:
-
-                raise ValueError(
-                    "Ошибка размера DXF."
-                )
-
-        return {
-
-            "path": str(output),
-
-            "name": Path(name).stem[:40],
-
-        }
-
-    except Exception:
-
-        if output:
-
-            output.unlink(missing_ok=True)
-
-        raise
-
-
-# ============================================================
-# ОТДЕЛЬНЫЙ ВЫЧИСЛИТЕЛЬНЫЙ ПРОЦЕСС
-# ============================================================
-
-def execute_job(job):
-
-    action = job["action"]
-
-    s = job["session"]
-
-    cfg = s["settings"]
-
-    folder = user_dir(s["uid"])
-
-    profile = processing_profile(s)
-
-    if action == "detect":
-
-        return detect_format(
-            s["txt_path"]
-        )
-
-    if action == "parse":
-
-        raw, skipped = parse_points(
-
-            s["txt_path"],
-
-            s["format"],
-
-        )
-
-        path = (
-
-            folder / "in"
-
-            / f"points_{uuid4().hex}.json"
-
-        )
-
-        write_json(path, raw)
-
-        points = effective_points(s, raw)
-
-        return {
-
-            "path": str(path),
-
-            "stats": point_statistics(points),
-
-            "skipped": len(skipped),
-
-            "skipped_rows": skipped[:15],
-
-        }
-
-    if action == "statistics":
-
-        return point_statistics(
-
-            effective_points(s)
-
-        )
-
-    if action == "zip":
-
-        return extract_zip(
-
-            s["archive_path"],
-
-            folder / "in",
-
-        )
-
-    if action == "inspect":
-
-        return inspect_dxf(
-
-            s["underlay_path"]
-
-        )
-
-    if action == "pdf":
-
-        dxf = Path(s["last_dxf"])
-
-        if not dxf.is_file():
-
-            raise ValueError(
-                "DXF недоступен."
-            )
-
-        destination = dxf.with_suffix(".pdf")
-
-        temp = (
-
-            folder / "temp"
-
-            / f"{uuid4().hex}.pdf"
-
-        )
-
+    ctx = ssl.create_default_context()
+    if SMTP_PORT == 465:
+        server = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT,
+                                  timeout=40, context=ctx)
+    else:
+        server = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=40)
+
+    with server:
+        if SMTP_PORT != 465:
+            server.starttls(context=ctx)
+        if SMTP_USER:
+            server.login(SMTP_USER, SMTP_PASS)
+        if server.send_message(msg):
+            raise GeoError("Сервер отклонил письма.")
+
+    return {"message": "✅ Письмо принято почтовым сервером."}
+
+
+def max_send(s):
+    import requests
+
+    def trusted(url):
+        p = urlparse(url)
+        host = p.hostname or ""
+        return (p.scheme == "https" and p.username is None
+                and (host == "max.ru" or host.endswith(".max.ru")))
+
+    if not MAX_TOKEN or not trusted(MAX_API):
+        raise GeoError("MAX не настроен.")
+
+    headers = {"Authorization": MAX_TOKEN}
+    result = []
+
+    def post(url, **kwargs):
+        r = requests.post(url, allow_redirects=False, timeout=120, **kwargs)
+        if not 200 <= r.status_code < 300:
+            raise GeoError(f"MAX: HTTP {r.status_code}")
+        return r.json()
+
+    for path in outputs(s):
         try:
+            url = post(MAX_API + "/uploads", headers=headers,
+                       params={"type": "file"})["url"]
 
-            success = create_pdf(
+            if not trusted(url):
+                raise GeoError("Неизвестный адрес загрузки MAX.")
 
-                dxf,
+            with path.open("rb") as f:
+                token = post(url, files={"data": (path.name, f)})["token"]
 
-                temp,
+            payload = {
+                "text": path.name,
+                "attachments": [{"type": "file", "payload": {"token": token}}],
+            }
 
-            )
-
-            if not success:
-
-                raise ValueError(
-                    "PDF не сформирован."
+            for n in range(4):
+                r = requests.post(
+                    MAX_API + "/messages", headers=headers,
+                    params={"user_id": s["max_target"]}, json=payload,
+                    timeout=40, allow_redirects=False,
                 )
-
-            os.replace(temp, destination)
-
-        finally:
-
-            temp.unlink(missing_ok=True)
-
-        return {
-
-            "path": str(destination),
-
-        }
-
-    points = effective_points(s)
-
-    if action == "check":
-
-        geom = read_geometry(s)
-
-        return check_coordinates(
-
-            points,
-
-            geom,
-
-            profile["cs_points"],
-
-        )
-
-    cross, height = calculate_sizes(
-
-        points,
-
-        cfg,
-
-    )
-
-    labels, unresolved = place_labels(
-
-        points,
-
-        cfg,
-
-        cross,
-
-        height,
-
-    )
-
-    if action == "preview":
-
-        geom = (
-
-            read_geometry(s)
-
-            if has_underlay(s)
-
-            else None
-
-        )
-
-        png = (
-
-            folder / "temp"
-
-            / f"preview_{uuid4().hex}.png"
-
-        )
-
-        create_preview(
-
-            png,
-
-            points,
-
-            cfg,
-
-            geom,
-
-            labels,
-
-            cross,
-
-            height,
-
-            profile,
-
-        )
-
-        return {
-
-            "path": str(png),
-
-            "count": len(points),
-
-            "cross": cross,
-
-            "height": height,
-
-            "unresolved": unresolved,
-
-            "labels": len(labels),
-
-            "profile": profile,
-
-        }
-
-    if action == "dxf":
-
-        stamp = datetime.now().strftime(
-
-            "%Y%m%d_%H%M%S"
-
-        )
-
-        name = (
-
-            f"points_{stamp}_"
-
-            f"{uuid4().hex[:4]}.dxf"
-
-        )
-
-        destination = folder / "out" / name
-
-        temp = (
-
-            folder / "temp"
-
-            / f"{uuid4().hex}.dxf"
-
-        )
-
-        try:
-
-            info = create_dxf(
-
-                temp,
-
-                s,
-
-                points,
-
-                labels,
-
-                cross,
-
-                height,
-
-            )
-
-            os.replace(temp, destination)
-
-        finally:
-
-            temp.unlink(missing_ok=True)
-
-        return {
-
-            "path": str(destination),
-
-            "count": len(points),
-
-            "unresolved": unresolved,
-
-            "geometry": info,
-
-        }
-
-    raise ValueError(
-        "Неизвестная операция."
-    )
+                if "attachment.not.ready" in r.text and n < 3:
+                    time.sleep(2)
+                    continue
+                if not 200 <= r.status_code < 300:
+                    raise GeoError("MAX отклонил файл.")
+                break
+
+            result.append(f"✅ {path.name}")
+
+        except Exception as exc:
+            result.append(f"❌ {path.name}: {type(exc).__name__}")
+
+    return {"message": "\n".join(result) or "Нет файлов."}
+
+
+# ============================================================
+# ИЗОЛИРОВАННАЯ ОБРАБОТКА И RAM
+# ============================================================
+
+JOBS = {
+    "detect": lambda s: detect(s["txt_path"]),
+    "parse": parse,
+    "stats": lambda s: statistics(points(s)),
+    "zip": unzip, "inspect": inspect,
+    "check": check, "preview": preview,
+    "dxf": create_dxf, "pdf": create_pdf,
+    "email": email_send, "max": max_send,
+}
 
 
 def worker_main():
-
-    import contextlib
+    req = read(sys.argv[-1])
+    if not req:
+        return
 
     try:
+        result = JOBS[req["job"]](req["session"])
+        response = {"ok": True, "result": result}
 
-        data = sys.stdin.buffer.read(
-            2 * MB
-        )
-
-        job = json.loads(
-            data.decode("utf-8")
-        )
-
-        with contextlib.redirect_stdout(sys.stderr):
-
-            result = execute_job(job)
-
-        response = {
-
-            "ok": True,
-
-            "result": result,
-
-        }
+    except GeoError as exc:
+        response = {"ok": False, "error": str(exc)}
 
     except MemoryError:
-
-        response = {
-
-            "ok": False,
-
-            "error": "Недостаточно оперативной памяти.",
-
-        }
+        response = {"ok": False, "error": "Недостаточно памяти."}
 
     except Exception as exc:
-
-        logger.exception(
-            "Ошибка вычислительного процесса"
-        )
-
+        if req["job"] not in ("email", "max"):
+            log.exception("Ошибка операции %s", req["job"])
         response = {
-
             "ok": False,
-
-            "error": str(exc)[:400],
-
+            "error": f"Ошибка {req['job']}: {type(exc).__name__}",
         }
 
-    sys.stdout.buffer.write(
-
-        json.dumps(
-
-            response,
-
-            ensure_ascii=False,
-
-            allow_nan=False,
-
-        ).encode("utf-8")
-
-    )
+    write(req["response"], response)
 
 
-# ============================================================
-# ОЧЕРЕДЬ И МОНИТОРИНГ ПРОЦЕССОВ
-# ============================================================
-
-JOB_LOCK = asyncio.Lock()
-
-USER_LOCKS = {}
-
-WAITING_USERS = []
-
-CANCELLED = set()
-
-ACTIVE_USER = None
-
-LAST_JOB = {}
-
-JOB_COUNT = 0
-
-JOB_ERRORS = 0
-
-
-async def stop_worker(process):
-
-    if process.returncode is not None:
-
-        return
-
+def rss(pid):
     try:
+        p = psutil.Process(pid)
+        items = [p] + p.children(recursive=True)
+    except psutil.Error:
+        return 0.
 
-        process.terminate()
-
-    except ProcessLookupError:
-
-        return
-
-    try:
-
-        await asyncio.wait_for(
-
-            process.wait(),
-
-            timeout=3,
-
-        )
-
-    except asyncio.TimeoutError:
-
-        if process.returncode is None:
-
-            try:
-
-                process.kill()
-
-            except ProcessLookupError:
-
-                pass
-
-            await process.wait()
-
-
-async def read_limited(stream, limit):
-
-    buffer = bytearray()
-
-    overflow = False
-
-    while True:
-
-        chunk = await stream.read(65536)
-
-        if not chunk:
-
-            break
-
-        available = limit - len(buffer)
-
-        if available > 0:
-
-            buffer.extend(
-                chunk[:available]
-            )
-
-        if len(chunk) > max(0, available):
-
-            overflow = True
-
-    return bytes(buffer), overflow
-
-
-async def communicate_worker(process, data):
-
-    async def write_input():
-
+    total = 0
+    for item in items:
         try:
-
-            process.stdin.write(data)
-
-            await process.stdin.drain()
-
-        except (
-
-            BrokenPipeError,
-
-            ConnectionResetError,
-
-        ):
-
+            total += item.memory_info().rss
+        except psutil.Error:
             pass
 
-        finally:
-
-            process.stdin.close()
-
-    parts = await asyncio.gather(
-
-        write_input(),
-
-        read_limited(
-            process.stdout,
-            2 * MB,
-        ),
-
-        read_limited(
-            process.stderr,
-            128 * 1024,
-        ),
-
-        process.wait(),
-
-    )
-
-    stdout, overflow = parts[1]
-
-    stderr, _ = parts[2]
-
-    if overflow:
-
-        raise ValueError(
-            "Слишком большой ответ процесса."
-        )
-
-    return stdout, stderr
+    return total / MB
 
 
-async def run_job(action, s, context=None):
-
-    global ACTIVE_USER
-
-    global LAST_JOB
-
-    global JOB_COUNT
-
-    global JOB_ERRORS
-
-    uid = s["uid"]
-
-    if len(WAITING_USERS) >= MAX_QUEUE:
-
-        raise ValueError(
-            "Очередь заполнена. Попробуйте позднее."
-        )
-
-    ticket = {
-
-        "uid": uid,
-
-        "id": uuid4().hex,
-
-    }
-
-    WAITING_USERS.append(ticket)
-
-    acquired = False
-
-    process = None
-
-    communication = None
-
-    peak = 0.0
-
-    queue_started = time.monotonic()
-
-    started = queue_started
-
-    success = False
+def memory():
+    base = Path("/sys/fs/cgroup")
+    paths = [base]
 
     try:
-
-        if (
-
-            context
-
-            and (
-
-                JOB_LOCK.locked()
-
-                or len(WAITING_USERS) > 1
-
-            )
-
-        ):
-
-            await context.bot.send_message(
-
-                uid,
-
-                f"⏳ Задание в очереди.\n"
-
-                f"Позиция: {len(WAITING_USERS)}\n"
-
-                f"/stop — отменить",
-
-            )
-
-        while True:
-
-            if uid in CANCELLED:
-
-                raise ValueError(
-                    "Задание отменено."
-                )
-
-            if (
-
-                WAITING_USERS
-
-                and WAITING_USERS[0] is ticket
-
-                and not JOB_LOCK.locked()
-
-            ):
-
-                await JOB_LOCK.acquire()
-
-                acquired = True
-
-                WAITING_USERS.remove(ticket)
-
-                ACTIVE_USER = uid
-
-                break
-
-            if (
-
-                time.monotonic() - queue_started
-
-                > QUEUE_TIMEOUT
-
-            ):
-
-                raise ValueError(
-                    "Превышено время ожидания."
-                )
-
-            await asyncio.sleep(0.3)
-
-        memory = memory_info()
-
-        if memory["disk"] < MIN_FREE_DISK_MB:
-
-            raise ValueError(
-                "Недостаточно свободного места на диске."
-            )
-
-        start_limit = min(
-
-            START_RAM_MB,
-
-            memory["limit"] - WORKER_RAM_MB - 60,
-
-        )
-
-        if (
-
-            start_limit <= 0
-
-            or memory["used"] > start_limit
-
-        ):
-
-            raise ValueError(
-
-                "Сервер сейчас загружен.\n"
-
-                f"Используется RAM: {memory['used']} МБ.\n"
-
-                "Повторите через несколько минут."
-
-            )
-
-        data = json.dumps(
-
-            {
-
-                "action": action,
-
-                "session": s,
-
-            },
-
-            ensure_ascii=False,
-
-            allow_nan=False,
-
-        ).encode("utf-8")
-
-        if len(data) >= 2 * MB:
-
-            raise ValueError(
-                "Превышен размер сессии."
-            )
-
-        process = await asyncio.create_subprocess_exec(
-
-            sys.executable,
-
-            str(Path(__file__).resolve()),
-
-            "--worker",
-
-            stdin=asyncio.subprocess.PIPE,
-
-            stdout=asyncio.subprocess.PIPE,
-
-            stderr=asyncio.subprocess.PIPE,
-
-            cwd=str(BASE_DIR),
-
-        )
-
-        communication = asyncio.create_task(
-
-            communicate_worker(
-
-                process,
-
-                data,
-
-            )
-
-        )
-
-        started = time.monotonic()
-
-        JOB_COUNT += 1
-
-        while not communication.done():
-
-            if uid in CANCELLED:
-
-                raise ValueError(
-                    "Обработка отменена."
-                )
-
-            worker_ram = tree_memory(
-                process.pid
-            )
-
-            peak = max(
-                peak,
-                worker_ram,
-            )
-
-            memory = memory_info()
-
-            if worker_ram > WORKER_RAM_MB:
-
-                raise ValueError(
-
-                    "Обработка остановлена для защиты RAM.\n"
-
-                    f"Потребление процесса: {worker_ram:.1f} МБ.\n"
-
-                    f"Лимит: {WORKER_RAM_MB} МБ.\n"
-
-                    "Попробуйте упростить DXF."
-
-                )
-
-            stop_limit = min(
-
-                STOP_RAM_MB,
-
-                memory["limit"] * 0.90,
-
-            )
-
-            if memory["used"] >= stop_limit:
-
-                raise ValueError(
-
-                    "Обработка остановлена: "
-
-                    "высокая загрузка оперативной памяти."
-
-                )
-
-            if time.monotonic() - started > JOB_TIMEOUT:
-
-                raise ValueError(
-
-                    f"Превышено время обработки "
-
-                    f"{JOB_TIMEOUT} секунд."
-
-                )
-
-            await asyncio.sleep(0.25)
-
-        stdout, stderr = await communication
-
-        if process.returncode != 0:
-
-            logger.error(
-
-                "Worker failed: %s",
-
-                stderr.decode(
-
-                    "utf-8",
-
-                    errors="replace",
-
-                )[-2000:],
-
-            )
-
-            raise ValueError(
-
-                "Вычислительный процесс остановлен.\n"
-
-                "Возможна нехватка памяти или "
-
-                "слишком сложная структура файла."
-
-            )
-
+        for line in Path("/proc/self/cgroup").read_text().splitlines():
+            if line.startswith("0::"):
+                paths.insert(0, base / line[3:].lstrip("/"))
+    except OSError:
+        pass
+
+    for p in paths:
         try:
+            used = int((p / "memory.current").read_text()) / MB
+            limit = int((p / "memory.max").read_text()) / MB
+            if limit <= RAM * 2:
+                return used, min(limit, RAM), "cgroup"
+        except (ValueError, OSError):
+            continue
 
-            response = json.loads(
+    return rss(os.getpid()), RAM, "Только GEO BOT"
 
-                stdout.decode("utf-8")
 
-            )
+LOCKS = defaultdict(asyncio.Lock)
+JOB_LOCK = asyncio.Lock()
+WAITING = []
+CANCEL = set()
+ACTIVE = None
+COUNT = ERRORS = 0
+LAST = "Нет данных"
+INSTANCE = None
 
-        except (ValueError, UnicodeDecodeError):
 
-            raise ValueError(
+async def terminate(proc):
+    if proc is None or proc.returncode is not None:
+        return
+    try:
+        proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), 3)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+    except ProcessLookupError:
+        pass
 
-                "Ошибка получения результата обработки."
 
-            )
+async def job(s, name):
+    global ACTIVE, COUNT, ERRORS, LAST
 
-        if not response.get("ok"):
+    uid = s["uid"]
+    if uid in WAITING or ACTIVE == uid:
+        raise GeoError("Предыдущая операция ещё выполняется.")
+    if len(WAITING) >= QUEUE:
+        raise GeoError("Очередь заполнена.")
 
-            raise ValueError(
+    WAITING.append(uid)
+    acquired, proc, peak = False, None, 0.
+    temp = root(uid) / "temp"
+    request = temp / f"job_{unique()}.json"
+    response = temp / f"result_{unique()}.json"
+    deadline = time.monotonic() + WAIT_TIME
 
-                response.get(
+    try:
+        while True:
+            if uid in CANCEL:
+                raise GeoError("Обработка отменена.")
+            if time.monotonic() > deadline:
+                raise GeoError("Превышено время ожидания очереди.")
+            if WAITING[0] == uid and not JOB_LOCK.locked():
+                await JOB_LOCK.acquire()
+                acquired = True
+                break
+            await asyncio.sleep(.25)
 
-                    "error",
+        WAITING.remove(uid)
+        ACTIVE = uid
 
-                    "Ошибка обработки.",
+        if shutil.disk_usage(WORK).free / MB < FREE_DISK:
+            raise GeoError("Недостаточно свободного места.")
 
-                )
+        used, limit, source = memory()
+        if used > min(START_RAM, limit - WORK_RAM - 60):
+            raise GeoError(f"Недостаточно памяти. Занято {used:.0f} МБ.")
 
-            )
+        write(request, {"job": name, "session": s, "response": str(response)})
 
-        success = True
+        start = time.monotonic()
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, str(Path(__file__).resolve()),
+            "--worker", str(request),
+            stdout=asyncio.subprocess.DEVNULL,
+        )
 
-        return response["result"]
+        while proc.returncode is None:
+            if uid in CANCEL:
+                raise GeoError("Обработка отменена.")
+            if time.monotonic() - start > TIMEOUT:
+                raise GeoError("Превышено время обработки.")
 
-    except BaseException:
+            current = rss(proc.pid)
+            peak = max(peak, current)
+            used, limit, source = memory()
 
-        JOB_ERRORS += 1
+            if current > WORK_RAM:
+                raise GeoError(f"Остановка: превышено {WORK_RAM} МБ RAM.")
 
-        if process is not None:
+            if used >= min(STOP_RAM, limit * .90):
+                raise GeoError("Остановка: высокая нагрузка на память.")
 
-            await stop_worker(process)
+            await asyncio.sleep(.25)
 
-        if communication is not None:
+        await proc.wait()
+        data = read(response)
 
-            if not communication.done():
+        if not data:
+            raise GeoError("Процесс завершился без результата. Проверьте RAM.")
 
-                communication.cancel()
+        if not data.get("ok"):
+            raise GeoError(data.get("error", "Ошибка обработки."))
 
-            await asyncio.gather(
+        COUNT += 1
+        LAST = f"{name}: {time.monotonic() - start:.1f} с, RSS {peak:.0f} МБ"
+        return data["result"]
 
-                communication,
-
-                return_exceptions=True,
-
-            )
-
+    except Exception:
+        ERRORS += 1
         raise
 
     finally:
+        await terminate(proc)
+        request.unlink(missing_ok=True)
+        response.unlink(missing_ok=True)
 
-        if ticket in WAITING_USERS:
-
-            WAITING_USERS.remove(ticket)
-
-        CANCELLED.discard(uid)
-
+        if uid in WAITING:
+            WAITING.remove(uid)
         if acquired:
-
-            LAST_JOB = {
-
-                "action": action,
-
-                "peak": round(peak, 1),
-
-                "duration": round(
-
-                    time.monotonic() - started,
-
-                    2,
-
-                ),
-
-                "success": success,
-
-            }
-
-            logger.info(
-
-                "Job=%s peak=%.1f MB success=%s",
-
-                action,
-
-                peak,
-
-                success,
-
-            )
-
-            ACTIVE_USER = None
-
+            ACTIVE = None
             JOB_LOCK.release()
 
 
 # ============================================================
-# EMAIL
+# УНИВЕРСАЛЬНЫЕ МЕНЮ TELEGRAM
 # ============================================================
 
-def output_files(s):
+HOME = ("🏠 Главное меню", "main")
+STATS = ("📊 К точкам", "stats")
+SETTINGS = ("⚙️ Настройки", "settings")
+MEMORY = ("💾 Подложки", "memory")
+PREVIEW = ("👁 Превью", "preview")
+GENERATE = ("📦 Создать DXF + PDF", "generate")
+CHECK = ("🔍 Проверить совмещение", "check")
+TRANSFORM = ("🎯 Совмещение", "transform")
+UPLOAD = ("📐 Загрузить DXF / ZIP", "upload_dxf")
+NEW = ("📄 Новый файл", "new")
 
-    value = s.get("last_dxf")
 
-    if not value or not Path(value).is_file():
+def pairs(items):
+    return [items[i:i + 2] for i in range(0, len(items), 2)]
 
-        raise ValueError(
-            "Сначала создайте DXF."
+
+def yes(value):
+    return "Да" if value else "Нет"
+
+
+def active_points(s):
+    return exists(s, s.get("points_path"))
+
+
+async def say(u, text, **kw):
+    return await u.effective_message.reply_text(text, **kw)
+
+
+async def menu(u, s, state, text, rows, back=None):
+    s["screen"], s["rev"] = state, unique()
+
+    if back:
+        rows = rows + [[("⬅️ Назад", back), HOME]]
+
+    keys = Keyboard([
+        [Button(title, callback_data=f"{s['rev']}:{action}")
+         for title, action in row]
+        for row in rows if row
+    ])
+
+    save(s)
+    return await say(u, text, reply_markup=keys)
+
+
+async def show(u, s, page):
+    st = s["settings"]
+    has = active_points(s)
+    project = s.get("underlay_name", "Нет")
+    back = "stats" if has else "main"
+
+    if page == "main":
+        rows = [[("📥 Загрузить TXT", "upload_txt")]]
+
+        if has:
+            rows += [[("📊 Продолжить работу", "stats")], [UPLOAD]]
+
+        rows += [[SETTINGS, MEMORY], [NEW]]
+
+        if outputs(s):
+            rows.append([("📦 Результаты", "done")])
+
+        return await menu(
+            u, s, page,
+            f"📐 GEO BOT {VERSION}\n\n"
+            f"TXT → DXF / PDF\n\n"
+            f"Точек: {s.get('count', 0)}\n"
+            f"Подложка: {project}\nX ↔ Y: {yes(st['swap_xy'])}",
+            rows,
         )
 
-    paths = [Path(value)]
+    if page == "format":
+        d = s.get("detected", {})
+        guess = FORMATS.get(d.get("format"), "Уточните формат")
+        sample = "\n".join(d.get("samples", []))
 
-    if s.get("last_pdf"):
-
-        pdf = Path(s["last_pdf"])
-
-        if not pdf.is_file():
-
-            raise ValueError(
-                "PDF недоступен."
-            )
-
-        paths.append(pdf)
-
-    return paths
-
-
-def send_email(address, paths):
-
-    if not all(
-
-        (
-
-            SMTP_HOST,
-
-            SMTP_USER,
-
-            SMTP_PASSWORD,
-
-            SMTP_FROM,
-
+        return await menu(
+            u, s, page,
+            f"📋 Структура TXT\n\n{sample}\n\n"
+            f"Предположительно: {guess}\n"
+            "Выберите формат. Дополнительные столбцы будут проигнорированы.",
+            pairs([(name, f"fmt:{key}") for key, name in FORMATS.items()]),
+            "main",
         )
 
-    ):
+    if page == "stats":
+        if not has:
+            return await show(u, s, "main")
 
-        raise ValueError(
-            "SMTP не настроен."
+        if "stats" not in s:
+            s["stats"] = await job(s, "stats")
+
+        d = s["stats"]
+
+        text = (
+            f"📊 {s.get('source_name', 'TXT')}\n\n"
+            f"Формат: {FORMATS.get(s.get('format'), '')}\n"
+            f"Принято: {d['n']}\n"
+            f"Пропущено: {s.get('skipped', 0)}\n"
+            f"Доп. столбцы: {s.get('extras', 0)} строк\n\n"
+            f"X: {d['x'][0]:.4f} … {d['x'][1]:.4f}\n"
+            f"Y: {d['y'][0]:.4f} … {d['y'][1]:.4f}\n"
         )
 
-    if sum(
+        if d["z"]:
+            a, b = d["z"]
+            text += f"H: {a:.4f} … {b:.4f}\nПерепад: {b - a:.4f} м\n"
+        else:
+            text += "Высоты отсутствуют\n"
 
-        p.stat().st_size
-
-        for p in paths
-
-    ) > 18 * MB:
-
-        raise ValueError(
-            "Общий размер вложений превышает 18 МБ."
+        text += (
+            f"\nПовторы №: {d['ids']}\nПовторы XY: {d['xy']}\n"
+            f"Удалённые точки: {d['out']}\n"
+            f"X ↔ Y: {yes(st['swap_xy'])}\n"
+            f"Единицы TXT: {st['txt_unit']}\nПодложка: {project}"
         )
 
-    msg = EmailMessage()
+        if d["out_ids"]:
+            text += "\nПроверить №: " + ", ".join(d["out_ids"])
+        if s.get("skipped_rows"):
+            text += "\nПропущены строки: " + ", ".join(
+                map(str, s["skipped_rows"])
+            )
 
-    msg["From"] = SMTP_FROM
+        rows = [
+            [("🔄 X ↔ Y", "swap"), ("📏 Единицы", "units")],
+            [UPLOAD, MEMORY],
+        ]
 
-    msg["To"] = address
+        if s.get("underlay_path"):
+            rows += [[CHECK], [TRANSFORM, ("❌ Без DXF", "remove")]]
 
-    msg["Subject"] = "Геодезические точки DXF + PDF"
+        rows += [
+            [PREVIEW, SETTINGS], [GENERATE],
+            [("📋 Изменить формат TXT", "format")], [HOME],
+        ]
 
-    msg.set_content(
+        return await menu(u, s, page, text, rows)
 
-        "Во вложении файлы, созданные геодезическим ботом."
+    if page == "settings":
+        buttons = []
+        for key, name in NAMES.items():
+            value = OPTIONS[key].get(st[key], "Свои")
+            buttons.append((f"{name}: {value}", f"choose:{key}"))
 
-    )
+        buttons += [
+            (f"{name}: {yes(st[key])}", f"toggle:{key}")
+            for key, name in TOGGLES.items()
+        ]
 
-    for path in paths:
+        rows = pairs(buttons) + [
+            [("📏 Единицы", "units"), ("♻️ Сброс", "defaults")]
+        ]
 
-        subtype = (
+        if has:
+            rows.append([STATS, PREVIEW])
 
-            "pdf"
-
-            if path.suffix.lower() == ".pdf"
-
-            else "octet-stream"
-
+        return await menu(
+            u, s, page,
+            "⚙️ Настройки оформления\n\n"
+            "Нажмите параметр для изменения.\n"
+            "Настройки сохраняются автоматически.",
+            rows, "main",
         )
 
-        msg.add_attachment(
+    if page.startswith("choose:"):
+        key = page.split(":")[1]
+        rows = pairs([(name, f"set:{key}:{value}")
+                      for value, name in OPTIONS[key].items()])
 
-            path.read_bytes(),
+        if key == "scale":
+            rows += pairs([
+                (f"{x} / {y}", f"preset:{x}:{y}")
+                for x, y in ((.4, .3), (.6, .4), (.8, .5), (1.2, .75))
+            ])
+            rows.append([("✏️ Свои размеры", "custom")])
 
-            maintype="application",
+        return await menu(u, s, page, NAMES[key], rows, "settings")
 
-            subtype=subtype,
+    if page == "units":
+        rows = [
+            [(f"{name}: {unit}", f"unit:{key}:{unit}")
+             for unit in ("m", "mm", "cm")]
+            for key, name in (("txt", "TXT"), ("dxf", "DXF"))
+        ]
 
-            filename=path.name,
-
+        return await menu(
+            u, s, page,
+            f"📏 Единицы измерения\n\nTXT: {st['txt_unit']}\n"
+            f"DXF: {s['dxf_unit']}\n\nРезультат в метрах.",
+            rows, "stats" if has else "settings",
         )
 
-    tls = ssl.create_default_context()
+    if page == "memory":
+        data = slots(s)
+        text, rows = "💾 Сохранённые подложки\n\n", []
 
-    if SMTP_PORT == 465:
+        for i in range(1, 6):
+            item = data.get(str(i))
+            text += f"{i}. {item.get('name', 'DXF') if item else 'Свободно'}\n"
+            row = []
 
-        with smtplib.SMTP_SSL(
+            if item:
+                row += [(f"📂 №{i}", f"load:{i}"),
+                        (f"🗑 №{i}", f"delete:{i}")]
 
-            SMTP_HOST,
+            if s.get("underlay_path"):
+                row.append((f"💾 №{i}", f"save:{i}"))
 
-            SMTP_PORT,
+            if row:
+                rows.append(row)
 
-            timeout=45,
+        return await menu(u, s, page, text, rows + [[UPLOAD]], back)
 
-            context=tls,
+    if page == "transform":
+        x, y = s["shift"]
 
-        ) as server:
-
-            server.login(
-
-                SMTP_USER,
-
-                SMTP_PASSWORD,
-
-            )
-
-            refused = server.send_message(msg)
-
-    else:
-
-        with smtplib.SMTP(
-
-            SMTP_HOST,
-
-            SMTP_PORT,
-
-            timeout=45,
-
-        ) as server:
-
-            server.ehlo()
-
-            server.starttls(context=tls)
-
-            server.ehlo()
-
-            server.login(
-
-                SMTP_USER,
-
-                SMTP_PASSWORD,
-
-            )
-
-            refused = server.send_message(msg)
-
-    if refused:
-
-        raise ValueError(
-            "Получатель отклонён почтовым сервером."
+        return await menu(
+            u, s, page,
+            f"🎯 Преобразование подложки\n\n"
+            f"ΔX: {x:.4f} м\nΔY: {y:.4f} м\n"
+            f"Угол: {s['angle']:.6f}°\n\n"
+            "Сначала поворот относительно начала координат, затем сдвиг.",
+            [[("↔️ Сдвиг", "shift"), ("🔄 Поворот", "angle")],
+             [("🎯 Контрольные точки", "control")],
+             [("♻️ Сбросить преобразование", "reset_transform")],
+             [CHECK]], "stats",
         )
 
+    if page == "report":
+        d = s["report"]
+        x, y = d["delta"]
+        b = d["bins"]
 
-# ============================================================
-# MAX
-# ============================================================
-
-def send_max(user_id, paths):
-
-    if not MAX_BOT_TOKEN:
-
-        raise ValueError(
-            "MAX не настроен."
+        text = (
+            f"🔍 Проверено точек: {d['checked']}\n"
+            f"Сегментов: {d['segments']}\n\n"
+            f"Минимум: {d['minimum']:.3f} м\n"
+            f"Медиана: {d['median']:.3f} м\n"
+            f"Среднее: {d['average']:.3f} м\n"
+            f"90%: {d['p90']:.3f} м\n"
+            f"Максимум: {d['maximum']:.3f} м\n\n"
+            f"До 0.1 м: {b[0]}\n0.1–0.5 м: {b[1]}\n"
+            f"0.5–1 м: {b[2]}\n1–5 м: {b[3]}\nБолее 5 м: {b[4]}\n\n"
+            f"При X ↔ Y: {d['swapped']:.3f} м\n"
+            f"Грубый абсолютный сдвиг по центрам:\n{x:.4f} {y:.4f}\n\n"
+            "Пространственная близость не является строительным допуском."
         )
 
-    headers = {
+        if d["suggest_swap"]:
+            text += "\n⚠️ Проверьте перестановку осей."
+        if d["median"] > 5:
+            text += "\n⚠️ Возможно несовпадение систем координат."
 
-        "Authorization": MAX_BOT_TOKEN,
+        return await menu(
+            u, s, page, text,
+            [[("🔄 X ↔ Y", "swap_check"), TRANSFORM],
+             [PREVIEW], [GENERATE]], "stats",
+        )
 
-    }
+    if page == "done":
+        files = outputs(s)
+        if not files:
+            return await show(u, s, "main")
 
-    result = []
+        text = "📦 Готовые файлы\n\n" + "\n".join(
+            f"{p.name}\n{p.stat().st_size / MB:.2f} МБ" for p in files
+        )
 
-    for path in paths:
+        rows = [[("📥 Отправить повторно", "resend")]]
 
-        try:
+        if not exists(s, s.get("last_pdf")):
+            rows.append([("📄 Повторить PDF", "retry_pdf")])
 
-            response = requests.post(
+        rows += [[("📧 Email", "email"), ("📨 MAX", "max")], [NEW]]
 
-                f"{MAX_API}/uploads",
+        return await menu(u, s, page, text, rows, back)
 
-                params={"type": "file"},
-
-                headers=headers,
-
-                timeout=30,
-
-            )
-
-            response.raise_for_status()
-
-            upload_data = response.json()
-
-            url = upload_data.get("url")
-
-            if not url:
-
-                raise ValueError
-
-            parsed = urlparse(url)
-
-            hostname = parsed.hostname or ""
-
-            if (
-
-                parsed.scheme != "https"
-
-                or not (
-
-                    hostname == "max.ru"
-
-                    or hostname.endswith(".max.ru")
-
-                )
-
-            ):
-
-                raise ValueError
-
-            with path.open("rb") as file:
-
-                upload = requests.post(
-
-                    url,
-
-                    files={
-
-                        "data": (
-
-                            path.name,
-
-                            file,
-
-                            "application/octet-stream",
-
-                        )
-
-                    },
-
-                    timeout=120,
-
-                    allow_redirects=False,
-
-                )
-
-            if not 200 <= upload.status_code < 300:
-
-                raise ValueError
-
-            token = (
-
-                upload.json().get("token")
-
-                or upload_data.get("token")
-
-            )
-
-            if not token:
-
-                raise ValueError
-
-            payload = {
-
-                "text": f"Файл: {path.name}",
-
-                "attachments": [
-
-                    {
-
-                        "type": "file",
-
-                        "payload": {
-
-                            "token": token,
-
-                        },
-
-                    }
-
-                ],
-
-            }
-
-            success = False
-
-            for attempt in range(4):
-
-                sent = requests.post(
-
-                    f"{MAX_API}/messages",
-
-                    params={"user_id": user_id},
-
-                    headers=headers,
-
-                    json=payload,
-
-                    timeout=30,
-
-                )
-
-                if 200 <= sent.status_code < 300:
-
-                    success = True
-
-                    break
-
-                if (
-
-                    "attachment.not.ready"
-
-                    not in sent.text.lower()
-
-                ):
-
-                    break
-
-                time.sleep(2 + attempt)
-
-            result.append(
-
-                (path.name, success)
-
-            )
-
-        except Exception:
-
-            logger.warning(
-                "MAX upload failed: %s",
-                path.name,
-            )
-
-            result.append(
-
-                (path.name, False)
-
-            )
-
-    return result
+    return await show(u, s, "main")
 
 
 # ============================================================
-# КЛАВИАТУРЫ TELEGRAM
+# ПОЛУЧЕНИЕ И ОТПРАВКА ФАЙЛОВ
 # ============================================================
 
-def keyboard(s, rows):
+async def receive(u, s):
+    doc = u.effective_message.document
+    name = Path(doc.file_name or "file").name[:150]
+    ext = Path(name).suffix.lower()
 
-    return InlineKeyboardMarkup(
+    limits = {".txt": TXT_LIMIT, ".dxf": min(DXF_LIMIT, 20 * MB),
+              ".zip": 19 * MB}
 
-        [
+    if ext not in limits:
+        raise GeoError("Отправьте TXT, DXF или ZIP с одним DXF.")
 
-            [
+    if doc.file_size and doc.file_size > limits[ext]:
+        raise GeoError("Превышен размер файла. Большой DXF отправьте в ZIP.")
 
-                InlineKeyboardButton(
+    if shutil.disk_usage(WORK).free / MB < FREE_DISK:
+        raise GeoError("Недостаточно свободного места.")
 
-                    text,
-
-                    callback_data=(
-
-                        f"{s['rev']}:{action}"
-
-                    ),
-
-                )
-
-                for text, action in row
-
-            ]
-
-            for row in rows
-
-        ]
-
-    )
-
-
-def main_rows(s):
-
-    rows = [
-
-        [
-
-            ("📥 Загрузить TXT", "upload"),
-
-        ],
-
-    ]
-
-    if has_points(s):
-
-        rows.extend(
-
-            [
-
-                [
-
-                    ("📐 Продолжить работу", "preview"),
-
-                ],
-
-                [
-
-                    ("📊 Проверка точек", "statistics"),
-
-                ],
-
-            ]
-
-        )
-
-    if s.get("last_dxf"):
-
-        rows.append(
-
-            [
-
-                ("📁 Последний результат", "done"),
-
-            ]
-
-        )
-
-    rows.extend(
-
-        [
-
-            [
-
-                ("⚙️ Настройки", "settings"),
-
-                ("💾 Подложки", "memory"),
-
-            ],
-
-            [
-
-                ("📄 Новый файл", "reset"),
-
-            ],
-
-        ]
-
-    )
-
-    return rows
-
-
-def preview_rows(s):
-
-    rows = [
-
-        [
-
-            ("✅ Создать DXF + PDF", "create"),
-
-        ],
-
-        [
-
-            ("🔄 Поменять X↔Y", "swap"),
-
-            ("📐 Размеры", "sizes"),
-
-        ],
-
-        [
-
-            ("🎨 Оформление", "settings"),
-
-            ("📊 Точки", "statistics"),
-
-        ],
-
-    ]
-
-    if has_underlay(s):
-
-        rows.extend(
-
-            [
-
-                [
-
-                    ("🔎 Проверка СК", "report"),
-
-                    ("🔁 Пересчитать", "recheck"),
-
-                ],
-
-                [
-
-                    ("✏️ Сдвиг X0 Y0", "shift"),
-
-                    ("🔃 Поворот", "angle"),
-
-                ],
-
-                [
-
-                    ("🎯 Контрольные точки", "control"),
-
-                ],
-
-                [
-
-                    ("📏 Единицы DXF", "dxf_units"),
-
-                    ("🔍 Изменить вид", "zoom"),
-
-                ],
-
-                [
-
-                    ("📂 Другая подложка", "underlay"),
-
-                    ("❌ Убрать", "remove"),
-
-                ],
-
-            ]
-
-        )
-
-    else:
-
-        rows.append(
-
-            [
-
-                ("📂 Добавить DXF-подложку", "underlay"),
-
-            ]
-
-        )
-
-    rows.append(
-
-        [
-
-            ("📄 Новый файл", "reset"),
-
-            ("🏠 Меню", "main"),
-
-        ]
-
-    )
-
-    return rows
-
-
-def settings_rows(s):
-
-    cfg = s["settings"]
-
-    rows = [
-
-        [
-
-            (
-
-                f"📝 {LABEL_NAMES[cfg['label']]}",
-
-                "cycle_label",
-
-            ),
-
-        ],
-
-        [
-
-            (
-
-                f"📍 {SYMBOL_NAMES[cfg['symbol']]}",
-
-                "cycle_symbol",
-
-            ),
-
-        ],
-
-        [
-
-            (
-
-                f"Точки: {COLOR_NAMES[cfg['point_color']]}",
-
-                "cycle_point_color",
-
-            ),
-
-        ],
-
-        [
-
-            (
-
-                f"Текст: {COLOR_NAMES[cfg['text_color']]}",
-
-                "cycle_text_color",
-
-            ),
-
-        ],
-
-        [
-
-            (
-
-                f"Подложка: {COLOR_NAMES[cfg['project_color']]}",
-
-                "cycle_project_color",
-
-            ),
-
-        ],
-
-        [
-
-            (
-
-                "✅ Разнесение подписей"
-
-                if cfg["avoid_overlap"]
-
-                else "❌ Разнесение подписей",
-
-                "toggle_overlap",
-
-            ),
-
-        ],
-
-        [
-
-            (
-
-                "📦 Пространственный DXF"
-
-                if cfg["mode3d"]
-
-                else "📄 Плоский DXF",
-
-                "toggle_3d",
-
-            ),
-
-        ],
-
-        [
-
-            (
-
-                f"Знаков отметки: {cfg['precision']}",
-
-                "precision",
-
-            ),
-
-        ],
-
-        [
-
-            ("📐 Размеры", "sizes"),
-
-            ("📏 Единицы TXT", "txt_units"),
-
-        ],
-
-        [
-
-            (
-
-                "🔄 Оси X↔Y"
-
-                if cfg["swap_xy"]
-
-                else "🔄 Исходные оси",
-
-                "settings_swap",
-
-            ),
-
-        ],
-
-    ]
-
-    if has_points(s):
-
-        rows.append(
-
-            [
-
-                ("✅ Применить и показать", "preview"),
-
-            ]
-
-        )
-
-    rows.append(
-
-        [
-
-            ("↩️ Сброс настроек", "defaults"),
-
-            ("🏠 Меню", "main"),
-
-        ]
-
-    )
-
-    return rows
-
-
-def sizes_rows():
-
-    return [
-
-        [
-
-            ("🤖 Автоматически", "size_auto"),
-
-        ],
-
-        [
-
-            ("0.4 / 0.3", "preset_04"),
-
-            ("0.6 / 0.4", "preset_06"),
-
-        ],
-
-        [
-
-            ("0.8 / 0.5", "preset_08"),
-
-            ("1.2 / 0.75", "preset_12"),
-
-        ],
-
-        [
-
-            ("1:50", "size_50"),
-
-            ("1:100", "size_100"),
-
-            ("1:200", "size_200"),
-
-        ],
-
-        [
-
-            ("1:500", "size_500"),
-
-            ("1:1000", "size_1000"),
-
-        ],
-
-        [
-
-            ("✏️ Свои размеры", "custom_size"),
-
-        ],
-
-        [
-
-            ("⬅️ Назад", "settings"),
-
-            ("🏠 Меню", "main"),
-
-        ],
-
-    ]
-
-
-def format_rows():
-
-    return [
-
-        [
-
-            ("№ X Y H", "fmt_ixyz"),
-
-            ("№ X Y", "fmt_ixy"),
-
-        ],
-
-        [
-
-            ("X Y H", "fmt_xyz"),
-
-            ("X Y", "fmt_xy"),
-
-        ],
-
-        [
-
-            ("📏 Единицы TXT", "txt_units"),
-
-        ],
-
-        [
-
-            ("🏠 Меню", "main"),
-
-        ],
-
-    ]
-
-
-def memory_rows(s):
-
-    memory = load_memory(s["uid"])
-
-    rows = []
-
-    for slot in range(1, MEMORY_SLOTS + 1):
-
-        if slot in memory:
-
-            rows.append(
-
-                [
-
-                    (
-
-                        f"💾 {slot}: {memory[slot]['name'][:35]}",
-
-                        f"load_{slot}",
-
-                    )
-
-                ]
-
-            )
-
-    rows.extend(
-
-        [
-
-            [
-
-                ("📤 Загрузить DXF / ZIP", "upload_dxf"),
-
-            ],
-
-            [
-
-                ("⬅️ Превью", "preview"),
-
-                ("🏠 Меню", "main"),
-
-            ],
-
-        ]
-
-    )
-
-    return rows
-
-
-def done_rows(s):
-
-    rows = []
-
-    if has_underlay(s):
-
-        rows.append(
-
-            [
-
-                ("💾 Сохранить подложку", "save_underlay"),
-
-            ]
-
-        )
-
-    if not s.get("last_pdf"):
-
-        rows.append(
-
-            [
-
-                ("🔄 Повторить создание PDF", "retry_pdf"),
-
-            ]
-
-        )
-
-    rows.extend(
-
-        [
-
-            [
-
-                ("📧 Email", "email"),
-
-                ("📱 MAX", "max"),
-
-            ],
-
-            [
-
-                ("⬅️ Вернуться к превью", "preview"),
-
-            ],
-
-            [
-
-                ("📄 Новый файл", "reset"),
-
-                ("🏠 Меню", "main"),
-
-            ],
-
-        ]
-
-    )
-
-    return rows
-
-
-def back_rows(target="main"):
-
-    return [
-
-        [
-
-            ("⬅️ Назад", target),
-
-            ("🏠 Меню", "main"),
-
-        ],
-
-    ]
-
-
-# ============================================================
-# ЭКРАНЫ
-# ============================================================
-
-async def screen(context, s, name, text, rows):
-
-    s["screen"] = name
-
-    s["rev"] = uuid4().hex[:8]
-
-    save_session(s)
-
-    await context.bot.send_message(
-
-        s["uid"],
-
-        text,
-
-        parse_mode=ParseMode.HTML,
-
-        reply_markup=keyboard(s, rows),
-
-    )
-
-
-async def show_main(context, s):
-
-    cfg = s["settings"]
-
-    text = [
-
-        "📐 <b>Геодезический помощник</b>",
-
-        "",
-
-        "TXT → DXF + PDF",
-
-        "",
-
-        f"Оси: {'X↔Y' if cfg['swap_xy'] else 'исходные'}",
-
-        f"Единицы TXT: {cfg['txt_unit']}",
-
-        f"Подпись: {LABEL_NAMES[cfg['label']]}",
-
-        f"Режим: {'3D' if cfg['mode3d'] else '2D'}",
-
-    ]
-
-    if has_points(s):
-
-        text.extend(
-
-            [
-
-                "",
-
-                f"📄 {h(s.get('source_name', 'TXT'))}",
-
-                f"📍 Точек: {s.get('count', 0)}",
-
-            ]
-
-        )
-
-    if has_underlay(s):
-
-        text.append(
-
-            f"📂 {h(s.get('underlay_name', 'DXF'))}"
-
-        )
-
-    text.extend(
-
-        [
-
-            "",
-
-            "Пришлите TXT или выберите действие.",
-
-            "",
-
-            "/resume — продолжить",
-
-            "/settings — настройки",
-
-            "/memory — подложки",
-
-            "/list — список файлов",
-
-            "/stop — остановить обработку",
-
-            "/cancel — сбросить сессию",
-
-        ]
-
-    )
-
-    await screen(
-
-        context,
-
-        s,
-
-        "main",
-
-        "\n".join(text),
-
-        main_rows(s),
-
-    )
-
-
-async def show_settings(context, s):
-
-    await screen(
-
-        context,
-
-        s,
-
-        "settings",
-
-        "⚙️ <b>Настройки оформления</b>\n\n"
-
-        "Нажимайте на параметр для изменения.\n"
-
-        "Настройки сохраняются автоматически.\n\n"
-
-        "В режиме 2D исходная высота сохраняется "
-
-        "в атрибуте H.",
-
-        settings_rows(s),
-
-    )
-
-
-async def show_format(context, s):
-
-    detected = s["detected"]
-
-    sample = "\n".join(
-
-        detected["sample"]
-
-    )
-
-    text = (
-
-        f"📄 <b>{h(s['source_name'])}</b>\n\n"
-
-        f"Строк: {detected['rows']}\n"
-
-        f"Единицы: {s['settings']['txt_unit']}\n\n"
-
-        f"<pre>{h(sample)}</pre>\n"
-
-        f"Предполагаемый формат:\n"
-
-        f"<b>{h(detected['suggestion'])}</b>\n\n"
-
-        "Выберите структуру исходного TXT.\n"
-
-        "Перестановка X/Y выполняется отдельно."
-
-    )
-
-    await screen(
-
-        context,
-
-        s,
-
-        "format",
-
-        text,
-
-        format_rows(),
-
-    )
-
-
-async def show_statistics(context, s, stats=None):
-
-    if not has_points(s):
-
-        raise ValueError(
-            "Сначала загрузите TXT."
-        )
-
-    if stats is None:
-
-        stats = await run_job(
-
-            "statistics",
-
-            s,
-
-            context,
-
-        )
-
-    sample = "\n".join(
-
-        f"{pid} {x:.3f} {y:.3f} {z:.3f}"
-
-        for pid, x, y, z in stats["sample"]
-
-    )
-
-    lines = [
-
-        "📊 <b>Проверка точек</b>",
-
-        "",
-
-        f"Прочитано: {stats['count']}",
-
-        f"Пропущено: {s.get('skipped', 0)}",
-
-        "",
-
-        "Координаты после преобразования, м:",
-
-        f"<pre>{h(sample)}</pre>",
-
-        "",
-
-        f"X: {stats['xmin']:.3f} … {stats['xmax']:.3f}",
-
-        f"Y: {stats['ymin']:.3f} … {stats['ymax']:.3f}",
-
-        f"H: {stats['zmin']:.3f} … {stats['zmax']:.3f}",
-
-        "",
-
-        f"Повторных ID: {stats['duplicate_count']}",
-
-        f"Повторных XY: {stats['repeated_xy']}",
-
-        f"Возможных выбросов: {stats['outlier_count']}",
-
-    ]
-
-    if stats["duplicate_ids"]:
-
-        lines.append(
-
-            "Повторные номера: "
-
-            + h(", ".join(stats["duplicate_ids"]))
-
-        )
-
-    if stats["outliers"]:
-
-        lines.append(
-
-            "Проверить точки: "
-
-            + h(", ".join(stats["outliers"]))
-
-        )
-
-    if s.get("skipped_rows"):
-
-        lines.append(
-
-            "Пропущенные строки: "
-
-            + ", ".join(
-
-                str(v) for v in s["skipped_rows"]
-
-            )
-
-        )
-
-    lines.append(
-
-        "\nПодозрительные точки не удаляются."
-
-    )
-
-    rows = [
-
-        [
-
-            ("✅ Продолжить", "preview"),
-
-        ],
-
-        [
-
-            ("🔄 Поменять X↔Y", "stats_swap"),
-
-            ("📏 Единицы", "txt_units"),
-
-        ],
-
-        [
-
-            ("📝 Изменить формат", "format"),
-
-        ],
-
-        [
-
-            ("⚙️ Настройки", "settings"),
-
-            ("🏠 Меню", "main"),
-
-        ],
-
-    ]
-
-    await screen(
-
-        context,
-
-        s,
-
-        "statistics",
-
-        "\n".join(lines),
-
-        rows,
-
-    )
-
-
-async def show_units(context, s, target):
-
-    prefix = (
-
-        "tu"
-
-        if target == "txt"
-
-        else "du"
-
-    )
-
-    rows = [
-
-        [
-
-            ("Метры", f"{prefix}_m"),
-
-            ("Миллиметры", f"{prefix}_mm"),
-
-        ],
-
-        [
-
-            ("Сантиметры", f"{prefix}_cm"),
-
-        ],
-
-        [
-
-            ("🏠 Меню", "main"),
-
-        ],
-
-    ]
-
-    await screen(
-
-        context,
-
-        s,
-
-        f"{target}_units",
-
-        f"📏 Выберите единицы {target.upper()}.",
-
-        rows,
-
-    )
-
-
-async def show_report(context, s):
-
-    r = s.get("report")
-
-    if not r:
-
-        await show_preview(context, s)
-
-        return
-
-    dx, dy = s["shift"]
-
-    cx, cy = r["delta_center"]
-
-    bins = r["bins"]
-
-    lines = [
-
-        "🔎 <b>Проверка совмещения</b>",
-
-        "",
-
-        f"Проверено точек: {r['checked']}",
-
-        f"Сегментов: {r['segments']}",
-
-        f"Единицы DXF: {s['dxf_unit']}",
-
-        f"Поворот: {s['angle']:.6f}°",
-
-        f"Сдвиг: <code>{dx:.3f} {dy:.3f}</code>",
-
-        "",
-
-        f"Минимум: {r['minimum']:.3f} м",
-
-        f"Медиана: {r['median']:.3f} м",
-
-        f"Среднее: {r['average']:.3f} м",
-
-        f"90-й процентиль: {r['p90']:.3f} м",
-
-        f"Максимум: {r['maximum']:.3f} м",
-
-        f"Со сменой X/Y: {r['swapped']:.3f} м",
-
-        "",
-
-        f"До 0.10 м: {bins[0]}",
-
-        f"0.10–0.50 м: {bins[1]}",
-
-        f"0.50–1.00 м: {bins[2]}",
-
-        f"1.00–5.00 м: {bins[3]}",
-
-        f"Более 5 м: {bins[4]}",
-
-    ]
-
-    if r["ok"]:
-
-        lines.append(
-
-            "\n✅ Предварительное совмещение хорошее."
-
-        )
-
-    elif r["suggest_swap"]:
-
-        lines.append(
-
-            "\n⚠️ Рекомендуется поменять X↔Y."
-
-        )
-
-    else:
-
-        lines.extend(
-
-            [
-
-                "\n⚠️ Точки удалены от геометрии.",
-
-                "Приблизительный полный сдвиг по границам:",
-
-                f"<code>{dx + cx:.3f} {dy + cy:.3f}</code>",
-
-            ]
-
-        )
-
-    lines.extend(
-
-        [
-
-            "",
-
-            f"Пропущено объектов: {r['skipped']}",
-
-            f"Неподдерживаемых объектов: {r['unsupported']}",
-
-            "",
-
-            "Проверка близости не подтверждает "
-
-            "идентичность систем координат.",
-
-        ]
-
-    )
-
-    await screen(
-
-        context,
-
-        s,
-
-        "report",
-
-        "\n".join(lines),
-
-        preview_rows(s),
-
-    )
-
-
-async def show_preview(context, s):
-
-    if not has_points(s):
-
-        raise ValueError(
-            "Сначала загрузите TXT."
-        )
-
-    if has_underlay(s) and not s.get("dxf_unit"):
-
-        await show_units(
-
-            context,
-
-            s,
-
-            "dxf",
-
-        )
-
-        return
-
-    wait = await context.bot.send_message(
-
-        s["uid"],
-
-        "⏳ Подготовка данных…\n"
-
-        "/stop — остановить обработку",
-
-    )
-
-    png = None
+    path = root(s["uid"]) / "in" / f"input_{unique()}{ext}"
+    await say(u, "⏳ Получаю и проверяю файл…")
 
     try:
+        f = await doc.get_file()
+        await f.download_to_drive(custom_path=path, read_timeout=120)
 
-        if has_underlay(s) and not s.get("report"):
+        if path.stat().st_size > limits[ext]:
+            raise GeoError("Превышен размер файла.")
 
-            await wait.edit_text(
+        temp = dict(s)
 
-                "⏳ Этап 1/2. Проверка совмещения…\n"
+        if ext == ".txt":
+            temp["txt_path"] = str(path)
+            detected = await job(temp, "detect")
 
-                "/stop — остановить обработку"
+            invalidate(s, True)
 
-            )
+            for key in ("count", "points_path", "format", "skipped",
+                        "skipped_rows", "extras"):
+                s.pop(key, None)
 
-            s["report"] = await run_job(
+            s.update(txt_path=str(path), source_name=name, detected=detected)
+            save(s)
+            return await show(u, s, "format")
 
-                "check",
+        if ext == ".zip":
+            temp["zip_path"] = str(path)
+            temp.update(await job(temp, "zip"))
+        else:
+            temp.update(underlay_path=str(path), underlay_name=name)
 
-                s,
+        info = await job(temp, "inspect")
+        invalidate(s)
 
-                context,
-
-            )
-
-            save_session(s)
-
-        await wait.edit_text(
-
-            "🖼 Создание предварительного просмотра…\n"
-
-            "/stop — остановить обработку"
-
+        s.update(
+            underlay_path=temp["underlay_path"],
+            underlay_name=temp["underlay_name"],
+            dxf_unit=info["dxf_unit"], shift=[0., 0.], angle=0.,
         )
+        save(s)
 
-        result = await run_job(
+        text = (f"✅ Подложка загружена\nОбъектов: {info['entities']}\n"
+                f"Единицы: {info['dxf_unit']}")
 
-            "preview",
+        if not info["known"]:
+            text += "\n⚠️ Уточните единицы DXF вручную."
 
-            s,
-
-            context,
-
-        )
-
-        png = Path(result["path"])
-
-        cfg = s["settings"]
-
-        s["count"] = result["count"]
-
-        lines = [
-
-            "🗺 <b>Предварительный просмотр</b>",
-
-            "",
-
-            f"Точек: {result['count']}",
-
-            f"Крест: {result['cross']:.3f} м",
-
-            f"Текст: {result['height']:.3f} м",
-
-            f"Подпись: {LABEL_NAMES[cfg['label']]}",
-
-            f"Оси: {'X↔Y' if cfg['swap_xy'] else 'исходные'}",
-
-            f"Режим: {'3D' if cfg['mode3d'] else '2D'}",
-
-            f"Обработка: {result['profile']['name']}",
-
-        ]
-
-        report = s.get("report")
-
-        if report and has_underlay(s):
-
-            lines.extend(
-
-                [
-
-                    "",
-
-                    f"📂 {h(s['underlay_name'])}",
-
-                    f"Медиана: {report['median']:.3f} м",
-
-                    (
-
-                        "✅ Предварительное совмещение хорошее"
-
-                        if report["ok"]
-
-                        else "⚠️ Проверьте совмещение"
-
-                    ),
-
-                ]
-
-            )
-
-        if result["unresolved"]:
-
-            lines.append(
-
-                f"⚠️ Возможных пересечений подписей: "
-
-                f"{result['unresolved']}"
-
-            )
-
-        if (
-
-            result["labels"]
-
-            > result["profile"]["labels"]
-
-        ):
-
-            lines.append(
-
-                "На превью показана часть подписей. "
-
-                "В DXF сохраняются все."
-
-            )
-
-        s["screen"] = "preview"
-
-        s["rev"] = uuid4().hex[:8]
-
-        save_session(s)
-
-        with png.open("rb") as file:
-
-            await context.bot.send_photo(
-
-                s["uid"],
-
-                file,
-
-                caption="\n".join(lines),
-
-                parse_mode=ParseMode.HTML,
-
-                reply_markup=keyboard(
-
-                    s,
-
-                    preview_rows(s),
-
-                ),
-
-            )
-
-    finally:
-
-        if png:
-
-            png.unlink(missing_ok=True)
-
-        try:
-
-            await wait.delete()
-
-        except Exception:
-
-            pass
-
-
-# ============================================================
-# ОТПРАВКА ГОТОВЫХ ФАЙЛОВ
-# ============================================================
-
-async def send_document(context, uid, path, caption=None):
-
-    path = Path(path)
-
-    if not path.is_file():
-
-        raise ValueError(
-            "Готовый файл недоступен."
-        )
-
-    if path.stat().st_size > 49 * MB:
-
-        raise ValueError(
-
-            f"Файл {path.name} слишком большой "
-
-            "для стандартной отправки Telegram."
-
-        )
-
-    with path.open("rb") as file:
-
-        await context.bot.send_document(
-
-            uid,
-
-            file,
-
-            filename=path.name,
-
-            caption=caption,
-
-            parse_mode=ParseMode.HTML,
-
-            read_timeout=150,
-
-            write_timeout=150,
-
-        )
-
-
-async def show_done(context, s):
-
-    await screen(
-
-        context,
-
-        s,
-
-        "done",
-
-        "✅ <b>Готово</b>\n\n"
-
-        "Выберите дальнейшее действие.",
-
-        done_rows(s),
-
-    )
-
-
-async def make_pdf(context, s):
-
-    result = await run_job(
-
-        "pdf",
-
-        s,
-
-        context,
-
-    )
-
-    s["last_pdf"] = result["path"]
-
-    save_session(s)
-
-    await send_document(
-
-        context,
-
-        s["uid"],
-
-        result["path"],
-
-    )
-
-
-async def create_files(context, s):
-
-    if not has_points(s):
-
-        raise ValueError(
-            "Сначала загрузите TXT."
-        )
-
-    uid = s["uid"]
-
-    wait = await context.bot.send_message(
-
-        uid,
-
-        "⏳ Этап 1/2. Создаю DXF…\n"
-
-        "/stop — остановить обработку",
-
-    )
-
-    try:
-
-        result = await run_job(
-
-            "dxf",
-
-            s,
-
-            context,
-
-        )
-
-        s["last_dxf"] = result["path"]
-
-        s["last_pdf"] = None
-
-        save_session(s)
-
-        info = result["geometry"]
-
-        lines = [
-
-            "✅ <b>DXF сформирован</b>",
-
-            "",
-
-            f"Точек: {result['count']}",
-
-            "Единицы: метры",
-
-            (
-
-                "Режим: 3D"
-
-                if s["settings"]["mode3d"]
-
-                else "Режим: 2D"
-
-            ),
-
-        ]
-
-        if info["fallback"]:
-
-            lines.append(
-
-                f"Заменено полилиниями: {info['fallback']}"
-
-            )
-
-        if info["skipped"]:
-
-            lines.append(
-
-                f"⚠️ Пропущено объектов: {info['skipped']}"
-
-            )
-
-        if info["unsupported"]:
-
-            lines.append(
-
-                f"Неподдерживаемых объектов: "
-
-                f"{info['unsupported']}"
-
-            )
-
-        if result["unresolved"]:
-
-            lines.append(
-
-                f"⚠️ Возможных пересечений подписей: "
-
-                f"{result['unresolved']}"
-
-            )
-
-        if s.get("report") and not s["report"]["ok"]:
-
-            lines.append(
-
-                "⚠️ Создано с предупреждением о совмещении."
-
-            )
-
-        await send_document(
-
-            context,
-
-            uid,
-
-            result["path"],
-
-            "\n".join(lines),
-
-        )
-
-        await wait.edit_text(
-
-            "✅ DXF отправлен.\n"
-
-            "⏳ Этап 2/2. Создаю PDF…\n"
-
-            "/stop — остановить обработку"
-
-        )
-
-        try:
-
-            await make_pdf(context, s)
-
-        except Exception as exc:
-
-            logger.warning(
-
-                "PDF error: %s",
-
-                exc,
-
-            )
-
-            await context.bot.send_message(
-
-                uid,
-
-                "⚠️ PDF не удалось сформировать "
-
-                "или отправить.\n"
-
-                "DXF сохранён.\n\n"
-
-                "Можно повторить создание PDF отдельно.",
-
-            )
-
-        await show_done(context, s)
-
-    finally:
-
-        try:
-
-            await wait.delete()
-
-        except Exception:
-
-            pass
-
-
-# ============================================================
-# ЗАГРУЗКА ДОКУМЕНТОВ
-# ============================================================
-
-async def download_file(context, doc, path, limit):
-
-    if doc.file_size and doc.file_size > limit:
-
-        raise ValueError(
-
-            f"Максимальный размер: {limit // MB} МБ."
-
-        )
-
-    if memory_info()["disk"] < MIN_FREE_DISK_MB:
-
-        raise ValueError(
-            "Недостаточно свободного места."
-        )
-
-    try:
-
-        remote = await context.bot.get_file(
-
-            doc.file_id
-
-        )
-
-        await remote.download_to_drive(
-
-            custom_path=path,
-
-            read_timeout=120,
-
-        )
-
-        if not 0 < path.stat().st_size <= limit:
-
-            raise ValueError(
-                "Недопустимый размер файла."
-            )
+        await say(u, text)
+        return await show(u, s, "stats" if active_points(s) else "memory")
 
     except Exception:
-
-        path.unlink(missing_ok=True)
-
+        if str(path) not in (s.get("txt_path"), s.get("underlay_path")):
+            path.unlink(missing_ok=True)
         raise
 
 
-async def handle_document(update, context, s):
+async def send_file(u, path):
+    path = Path(path)
 
-    doc = update.message.document
+    if not path.is_file() or not path.stat().st_size:
+        raise GeoError("Файл не найден.")
 
-    name = doc.file_name or ""
-
-    ext = Path(name).suffix.lower()
-
-    uid = s["uid"]
-
-    folder = user_dir(uid) / "in"
-
-    if ext not in (".txt", ".dxf", ".zip"):
-
-        raise ValueError(
-            "Пришлите TXT, DXF или ZIP с DXF."
-        )
-
-    wait = await update.message.reply_text(
-
-        "📥 Загружаю файл…"
-
-    )
+    if path.stat().st_size > 49 * MB:
+        return await say(u, f"⚠️ {path.name} слишком большой для Telegram.")
 
     try:
+        with path.open("rb") as f:
+            await u.effective_message.reply_document(
+                document=f, filename=path.name,
+                read_timeout=180, write_timeout=180, connect_timeout=30,
+            )
+    except Exception:
+        log.exception("Ошибка отправки файла")
+        await say(u, f"⚠️ {path.name} создан, но отправить его не удалось.")
 
-        if ext == ".txt":
 
-            path = folder / (
+async def generate(u, s, retry=False):
+    if not retry:
+        await say(u, "⏳ 1/2 — формирование DXF…")
+        result = await job(s, "dxf")
 
-                uuid4().hex[:10]
+        s["last_dxf"] = result["last_dxf"]
+        s.pop("last_pdf", None)
+        save(s)
 
-                + "_"
+        await send_file(u, s["last_dxf"])
 
-                + safe_name(name, ".txt")
-
+        if any(result[k] for k in ("skipped", "unsupported", "fallback")):
+            await say(
+                u, f"Подложка:\nПропущено: {result['skipped']}\n"
+                f"Неподдерживаемых: {result['unsupported']}\n"
+                f"Аппроксимировано: {result['fallback']}",
             )
 
-            await download_file(
+    if s["uid"] not in CANCEL:
+        await say(u, "⏳ 2/2 — формирование PDF…")
 
-                context,
+        try:
+            s.update(await job(s, "pdf"))
+            save(s)
+            await send_file(u, s["last_pdf"])
+        except GeoError as exc:
+            await say(u, f"⚠️ DXF сохранён. PDF не создан:\n{exc}")
 
-                doc,
+    return await show(u, s, "done")
 
-                path,
 
-                MAX_TXT_SIZE,
+async def send_preview(u, s):
+    await say(u, "⏳ Формирую предварительный просмотр…")
+    d = await job(s, "preview")
+    path = Path(d["path"])
 
+    try:
+        with path.open("rb") as f:
+            await u.effective_message.reply_photo(
+                photo=f, read_timeout=90, write_timeout=90,
+            )
+    finally:
+        path.unlink(missing_ok=True)
+
+    return await menu(
+        u, s, "preview",
+        f"👁 Режим: {d['mode']}\n"
+        f"Знак: {d['cross']:.3f} м\nТекст: {d['height']:.3f} м\n"
+        f"Подписей на превью: {d['drawn']}\n"
+        f"Возможных пересечений: {d['overlaps']}\n\n"
+        "Количество мелких подписей на превью ограничено.",
+        [[GENERATE], [SETTINGS, ("🔎 Изменить обзор", "zoom_preview")]],
+        "stats",
+    )
+
+
+# ============================================================
+# СОХРАНЁННЫЕ ПОДЛОЖКИ
+# ============================================================
+
+async def slot_action(u, s, operation, slot):
+    if slot not in ("1", "2", "3", "4", "5"):
+        raise GeoError("Неверный слот.")
+
+    data = slots(s)
+    p = root(s["uid"])
+    item = data.get(slot)
+
+    if operation == "save":
+        if not exists(s, s.get("underlay_path")):
+            raise GeoError("Сначала загрузите DXF.")
+
+        source = Path(s["underlay_path"])
+        dest = p / "underlays" / f"slot{slot}.dxf"
+
+        if source.resolve() != dest.resolve():
+            if shutil.disk_usage(p).free < FREE_DISK * MB + source.stat().st_size:
+                raise GeoError("Недостаточно места для сохранения.")
+
+            tmp = dest.with_suffix(".tmp")
+            try:
+                await asyncio.to_thread(shutil.copyfile, source, tmp)
+                os.replace(tmp, dest)
+            finally:
+                tmp.unlink(missing_ok=True)
+
+        data[slot] = {
+            "file": str(dest), "name": s["underlay_name"],
+            "units": s["dxf_unit"], "shift": s["shift"],
+            "angle": s["angle"], "saved": time.time(),
+        }
+
+        await say(u, f"✅ Подложка №{slot} сохранена.")
+
+    elif operation == "load":
+        if not item:
+            raise GeoError("Слот пуст.")
+
+        s.update(
+            underlay_path=item["file"],
+            underlay_name=item.get("name", "DXF"),
+            dxf_unit=item.get("units", "m"),
+            shift=item.get("shift", [0., 0.]),
+            angle=item.get("angle", 0.),
+        )
+
+        invalidate(s)
+        return await show(u, s, "stats" if active_points(s) else "main")
+
+    elif operation == "delete" and item:
+        if s.get("underlay_path") == item["file"]:
+            s.pop("underlay_path", None)
+            s.pop("underlay_name", None)
+            s.update(shift=[0., 0.], angle=0.)
+            invalidate(s)
+
+        path = Path(item["file"]).resolve()
+        if path.is_relative_to((p / "underlays").resolve()):
+            path.unlink(missing_ok=True)
+
+        data.pop(slot)
+
+    write(p / "memory.json", data)
+    return await show(u, s, "memory")
+
+
+# ============================================================
+# ДЕЙСТВИЯ ПОЛЬЗОВАТЕЛЯ
+# ============================================================
+
+PROMPTS = {
+    "upload_txt": (
+        "📥 Отправьте TXT с координатами.\n"
+        "Пустые столбцы в конце удаляются автоматически.", "main",
+    ),
+    "upload_dxf": (
+        "📐 DXF до 20 МБ или ZIP до 19 МБ\n"
+        "с одним DXF до 30 МБ.", "stats",
+    ),
+    "shift": (
+        "Введите новый абсолютный сдвиг ΔX ΔY в метрах.\n"
+        "Пример: 100.250 -25.730", "transform",
+    ),
+    "angle": (
+        "Введите абсолютный угол в градусах.\n"
+        "Положительный — против часовой стрелки.", "transform",
+    ),
+    "control": (
+        "Контрольные точки в метрах:\n\n"
+        "Xд1 Yд1 Xц1 Yц1\nXд2 Yд2 Xц2 Yц2\n\n"
+        "Можно одну или две пары.\n"
+        "д — исходная подложка до преобразования.\n"
+        "ц — целевые координаты AutoCAD.", "transform",
+    ),
+    "custom": (
+        "Введите размер знака и высоту текста в метрах.\n"
+        "Пример: 0.7 0.45", "choose:scale",
+    ),
+    "email": ("Введите Email получателя.", "done"),
+    "max": ("Введите числовой ID получателя MAX.", "done"),
+}
+
+
+async def action(u, s, data):
+    st = s["settings"]
+    op, *args = data.split(":")
+
+    if op in ("main", "stats", "settings", "units", "memory",
+              "transform", "format", "done", "choose", "report"):
+        return await show(u, s, data)
+
+    if op == "new":
+        uid = s["uid"]
+        s.clear()
+        s.update(fresh(uid))
+        op = "upload_txt"
+
+    if op in PROMPTS:
+        text, back = PROMPTS[op]
+
+        if back == "stats" and not active_points(s):
+            back = "main"
+
+        return await menu(u, s, op, text, [], back)
+
+    if op == "fmt":
+        fmt = args[0]
+
+        if fmt not in FORMATS or not exists(s, s.get("txt_path")):
+            raise GeoError("Загрузите TXT заново.")
+
+        result = await job({**s, "format": fmt}, "parse")
+        invalidate(s, True)
+        s.update(result, format=fmt)
+        save(s)
+        return await show(u, s, "stats")
+
+    if op in ("save", "load", "delete"):
+        return await slot_action(u, s, op, args[0])
+
+    if op in ("set", "toggle", "preset", "defaults", "unit",
+              "swap", "swap_check", "zoom_preview"):
+        coordinate_change = False
+        target = "settings"
+
+        if op == "set":
+            key, value = args
+            choices = OPTIONS.get(key, {})
+            valid = {str(k): k for k in choices}
+
+            if value not in valid:
+                raise GeoError("Недопустимая настройка.")
+
+            st[key] = valid[value]
+
+        elif op == "toggle":
+            key = args[0]
+            if key not in TOGGLES:
+                raise GeoError("Неизвестная настройка.")
+            st[key] = not st[key]
+            coordinate_change = key == "swap_xy"
+
+        elif op == "preset":
+            st.update(scale="custom", cross=float(args[0]), height=float(args[1]))
+
+        elif op == "defaults":
+            s["settings"] = DEFAULT.copy()
+            coordinate_change = True
+
+        elif op == "unit":
+            source, unit = args
+            if unit not in UNITS:
+                raise GeoError("Неизвестные единицы.")
+
+            if source == "txt":
+                st["txt_unit"] = unit
+                coordinate_change = True
+            else:
+                s["dxf_unit"] = unit
+
+            target = "units"
+
+        elif op == "zoom_preview":
+            st["zoom"] = not st["zoom"]
+            save(s, True)
+            return await send_preview(u, s)
+
+        else:
+            st["swap_xy"] = not st["swap_xy"]
+            coordinate_change = True
+            target = "stats"
+
+        if not (op == "toggle" and args[0] == "zoom"):
+            invalidate(s, coordinate_change)
+
+        save(s, True)
+
+        if op == "swap_check":
+            return await action(u, s, "check")
+
+        return await show(u, s, target)
+
+    if op in ("remove", "reset_transform", "apply_control"):
+        if op == "apply_control":
+            d = s.get("pending_control")
+            if not d:
+                raise GeoError("Введите контрольные точки заново.")
+            s.update(shift=d["shift"], angle=d["angle"])
+        else:
+            s.update(shift=[0., 0.], angle=0.)
+
+        if op == "remove":
+            s.pop("underlay_path", None)
+            s.pop("underlay_name", None)
+
+        invalidate(s)
+        return await show(u, s, "stats" if op == "remove" else "transform")
+
+    if op == "check":
+        await say(u, "⏳ Проверяю совмещение…")
+        s["report"] = await job(s, "check")
+        return await show(u, s, "report")
+
+    if op == "preview":
+        return await send_preview(u, s)
+
+    if op in ("generate", "retry_pdf"):
+        return await generate(u, s, op == "retry_pdf")
+
+    if op == "resend":
+        for p in outputs(s):
+            await send_file(u, p)
+        return await show(u, s, "done")
+
+    if op in ("confirm_email", "confirm_max"):
+        kind = op.split("_")[1]
+        key = f"{kind}_target"
+
+        if not s.get(key):
+            raise GeoError("Введите получателя заново.")
+
+        if time.time() - s.get("last_send", 0) < 30:
+            raise GeoError("Подождите 30 секунд.")
+
+        temp = dict(s)
+        s.pop(key, None)
+        s["last_send"] = time.time()
+        save(s)
+
+        await say(u, "⏳ Отправляю файлы…")
+        result = await job(temp, kind)
+        await say(u, result["message"])
+        return await show(u, s, "done")
+
+    return await show(u, s, "main")
+
+
+async def text_input(u, s, text):
+    state = s.get("screen")
+
+    if state in ("shift", "angle", "control", "custom"):
+        v = numbers(text)
+
+        if state == "control":
+            d = control(v)
+            s["pending_control"] = d
+
+            return await menu(
+                u, s, "confirm_control",
+                f"🎯 ΔX: {d['shift'][0]:.5f} м\n"
+                f"ΔY: {d['shift'][1]:.5f} м\n"
+                f"Угол: {d['angle']:.7f}°\n"
+                f"Остаток: {d['residual']:.5f} м\n"
+                "Масштаб не изменяется.",
+                [[("✅ Применить", "apply_control")]], "transform",
             )
 
-            candidate = new_session(uid)
+        if state == "custom":
+            if len(v) != 2 or not all(.001 <= n <= 100 for n in v):
+                raise GeoError("Введите два размера от 0.001 до 100 м.")
 
-            candidate["txt_path"] = str(path)
+            s["settings"].update(scale="custom", cross=v[0], height=v[1])
+            invalidate(s)
+            save(s, True)
+            return await show(u, s, "settings")
 
-            candidate["source_name"] = Path(name).stem[:60]
+        if state == "shift" and len(v) == 2:
+            s["shift"] = v
+        elif state == "angle" and len(v) == 1:
+            s["angle"] = v[0] % 360
+        else:
+            raise GeoError("Неверное количество чисел.")
 
-            candidate["detected"] = await run_job(
+        invalidate(s)
+        return await show(u, s, "transform")
 
-                "detect",
-
-                candidate,
-
-                context,
-
-            )
-
-            s.clear()
-
-            s.update(candidate)
-
-            await show_format(context, s)
-
-            return
-
-        if not has_points(s):
-
-            raise ValueError(
-                "Сначала загрузите TXT."
-            )
-
-        if ext == ".zip":
-
-            archive = folder / f"{uuid4().hex}.zip"
+    if state in ("email", "max"):
+        if state == "email":
+            from email_validator import validate_email, EmailNotValidError
 
             try:
-
-                await download_file(
-
-                    context,
-
-                    doc,
-
-                    archive,
-
-                    MAX_ZIP_SIZE,
-
-                )
-
-                candidate = dict(s)
-
-                candidate["archive_path"] = str(archive)
-
-                result = await run_job(
-
-                    "zip",
-
-                    candidate,
-
-                    context,
-
-                )
-
-                path = Path(result["path"])
-
-                underlay_name = result["name"]
-
-            finally:
-
-                archive.unlink(missing_ok=True)
-
+                target = validate_email(text, check_deliverability=False).normalized
+            except EmailNotValidError:
+                raise GeoError("Некорректный Email.")
         else:
+            if not text.isdigit() or len(text) > 20 or int(text) <= 0:
+                raise GeoError("Введите числовой ID MAX.")
+            target = int(text)
 
-            if doc.file_size and doc.file_size > 20 * MB:
+        s[f"{state}_target"] = target
 
-                raise ValueError(
-
-                    "Стандартный Telegram Bot API "
-
-                    "не позволяет скачать этот DXF.\n\n"
-
-                    "Упакуйте его в ZIP до 19 МБ.\n"
-
-                    "Распакованный DXF допускается до 30 МБ."
-
-                )
-
-            path = folder / (
-
-                uuid4().hex[:10]
-
-                + "_"
-
-                + safe_name(name, ".dxf")
-
-            )
-
-            await download_file(
-
-                context,
-
-                doc,
-
-                path,
-
-                min(MAX_DXF_SIZE, 20 * MB),
-
-            )
-
-            underlay_name = Path(name).stem[:40]
-
-        await wait.edit_text(
-
-            "📐 Проверяю структуру DXF…"
-
+        return await menu(
+            u, s, f"confirm_{state}",
+            f"Отправить готовые файлы получателю:\n{target}?",
+            [[("✅ Отправить", f"confirm_{state}")]], "done",
         )
 
-        candidate = dict(s)
-
-        candidate["underlay_path"] = str(path)
-
-        info = await run_job(
-
-            "inspect",
-
-            candidate,
-
-            context,
-
-        )
-
-        s["underlay_path"] = str(path)
-
-        s["underlay_name"] = underlay_name
-
-        s["dxf_unit"] = info["unit"]
-
-        s["shift"] = [0.0, 0.0]
-
-        s["angle"] = 0.0
-
-        invalidate(s)
-
-        save_session(s)
-
-        if s["dxf_unit"]:
-
-            await show_preview(context, s)
-
-        else:
-
-            await show_units(context, s, "dxf")
-
-    finally:
-
-        try:
-
-            await wait.delete()
-
-        except Exception:
-
-            pass
+    return await show(u, s, "main")
 
 
 # ============================================================
-# ВВОД ТЕКСТА
+# КОМАНДЫ И ДИСПЕТЧЕР
 # ============================================================
 
-async def handle_text(update, context, s):
-
-    text = update.message.text.strip()
-
-    current = s["screen"]
-
-    cfg = s["settings"]
-
-    if current == "custom_size":
-
-        cross, height = input_numbers(
-
-            text,
-
-            (2,),
-
-        )
-
-        if not 0.001 <= cross <= 100:
-
-            raise ValueError(
-                "Крест: от 0.001 до 100 м."
-            )
-
-        if not 0.001 <= height <= 50:
-
-            raise ValueError(
-                "Текст: от 0.001 до 50 м."
-            )
-
-        cfg["cross"] = cross
-
-        cfg["height"] = height
-
-        cfg["scale"] = "manual"
-
-        save_settings(s)
-
-        invalidate(s)
-
-        save_session(s)
-
-        if has_points(s):
-
-            await show_preview(context, s)
-
-        else:
-
-            await show_settings(context, s)
-
-        return
-
-    if current == "shift":
-
-        s["shift"] = input_numbers(
-
-            text,
-
-            (2,),
-
-        )
-
-        invalidate(s)
-
-        save_session(s)
-
-        await show_preview(context, s)
-
-        return
-
-    if current == "angle":
-
-        angle = input_numbers(
-
-            text,
-
-            (1,),
-
-        )[0]
-
-        if abs(angle) > 3600:
-
-            raise ValueError(
-                "Недопустимый угол."
-            )
-
-        s["angle"] = angle
-
-        invalidate(s)
-
-        save_session(s)
-
-        await show_preview(context, s)
-
-        return
-
-    if current == "control":
-
-        values = input_numbers(
-
-            text,
-
-            (4, 8),
-
-        )
-
-        result = control_transform(values)
-
-        s["pending_control"] = result
-
-        await screen(
-
-            context,
-
-            s,
-
-            "control_confirm",
-
-            "🎯 <b>Параметры совмещения</b>\n\n"
-
-            f"Угол: {result['angle']:.7f}°\n"
-
-            f"X0: {result['shift'][0]:.4f} м\n"
-
-            f"Y0: {result['shift'][1]:.4f} м\n"
-
-            f"Остаток: {result['residual'] * 1000:.2f} мм\n\n"
-
-            "Масштаб не изменяется.\n"
-
-            "Не является независимой проверкой точности.",
-
-            [
-
-                [
-
-                    ("✅ Применить", "control_apply"),
-
-                    ("❌ Отмена", "preview"),
-
-                ],
-
-                [
-
-                    ("🔄 Ввести повторно", "control"),
-
-                ],
-
-            ],
-
-        )
-
-        return
-
-    if current == "email":
-
-        try:
-
-            address = validate_email(
-
-                text,
-
-                check_deliverability=False,
-
-            ).normalized
-
-        except EmailNotValidError:
-
-            raise ValueError(
-                "Некорректный Email."
-            )
-
-        paths = output_files(s)
-
-        s["email_target"] = address
-
-        await screen(
-
-            context,
-
-            s,
-
-            "email_confirm",
-
-            f"📧 Получатель: <b>{h(address)}</b>\n\n"
-
-            + "\n".join(
-
-                h(p.name) for p in paths
-
-            ),
-
-            [
-
-                [
-
-                    ("✅ Отправить", "email_send"),
-
-                    ("❌ Отмена", "done"),
-
-                ]
-
-            ],
-
-        )
-
-        return
-
-    if current == "max":
-
-        if not re.fullmatch(r"[0-9]{1,20}", text):
-
-            raise ValueError(
-                "Введите числовой user_id MAX."
-            )
-
-        paths = output_files(s)
-
-        result = await asyncio.to_thread(
-
-            send_max,
-
-            text,
-
-            paths,
-
-        )
-
-        lines = ["📱 <b>Отправка MAX</b>", ""]
-
-        for name, success in result:
-
-            lines.append(
-
-                ("✅ " if success else "❌ ")
-
-                + h(name)
-
-            )
-
-        await screen(
-
-            context,
-
-            s,
-
-            "done",
-
-            "\n".join(lines),
-
-            done_rows(s),
-
-        )
-
-        return
-
-    await show_main(context, s)
-
-
-# ============================================================
-# СЛОТЫ ПОДЛОЖЕК
-# ============================================================
-
-async def save_slot(context, s, slot):
-
-    if not has_underlay(s):
-
-        raise ValueError(
-            "Нет загруженной подложки."
-        )
-
-    if not 1 <= slot <= MEMORY_SLOTS:
-
-        raise ValueError(
-            "Некорректный слот."
-        )
-
-    uid = s["uid"]
-
-    source = Path(s["underlay_path"])
-
-    destination = (
-
-        user_dir(uid)
-
-        / "underlays"
-
-        / f"slot{slot}.dxf"
-
-    )
-
-    if source.resolve() != destination.resolve():
-
-        temp = destination.with_suffix(
-
-            ".dxf.tmp"
-
-        )
-
-        await asyncio.to_thread(
-
-            shutil.copy2,
-
-            source,
-
-            temp,
-
-        )
-
-        os.replace(temp, destination)
-
-    memory = load_memory(uid)
-
-    memory[slot] = {
-
-        "file": str(destination),
-
-        "name": s["underlay_name"],
-
-        "units": s["dxf_unit"],
-
-        "shift": s["shift"],
-
-        "angle": s["angle"],
-
-        "saved": datetime.now().isoformat(
-
-            timespec="seconds"
-
-        ),
-
-    }
-
-    save_memory(uid, memory)
-
-    await screen(
-
-        context,
-
-        s,
-
-        "done",
-
-        f"💾 Подложка сохранена в слот {slot}.",
-
-        done_rows(s),
-
-    )
-
-
-async def load_slot(context, s, slot):
-
-    if not has_points(s):
-
-        raise ValueError(
-            "Сначала загрузите TXT."
-        )
-
-    memory = load_memory(s["uid"])
-
-    if slot not in memory:
-
-        raise ValueError(
-            "Слот недоступен."
-        )
-
-    item = memory[slot]
-
-    s["underlay_path"] = item["file"]
-
-    s["underlay_name"] = item["name"]
-
-    s["dxf_unit"] = item.get("units")
-
-    s["shift"] = item.get(
-
-        "shift",
-
-        [0.0, 0.0],
-
-    )
-
-    s["angle"] = item.get(
-
-        "angle",
-
-        0.0,
-
-    )
-
-    invalidate(s)
-
-    if s["dxf_unit"] not in UNIT_SCALE:
-
-        info = await run_job(
-
-            "inspect",
-
-            s,
-
-            context,
-
-        )
-
-        s["dxf_unit"] = info["unit"]
-
-    save_session(s)
-
-    await show_preview(context, s)
-
-
-# ============================================================
-# ОБРАБОТКА КНОПОК
-# ============================================================
-
-def cycle(value, options):
-
-    options = list(options)
-
-    try:
-
-        index = options.index(value)
-
-    except ValueError:
-
-        index = -1
-
-    return options[
-
-        (index + 1) % len(options)
-
-    ]
-
-
-async def handle_action(action, context, s):
-
-    cfg = s["settings"]
-
-    uid = s["uid"]
-
-    if action == "main":
-
-        await show_main(context, s)
-
-    elif action == "upload":
-
-        await screen(
-
-            context,
-
-            s,
-
-            "upload",
-
-            "📥 Пришлите TXT документом.",
-
-            back_rows(),
-
-        )
-
-    elif action == "reset":
-
-        await screen(
-
-            context,
-
-            s,
-
-            "reset",
-
-            "Начать работу с новым файлом?\n\n"
-
-            "Настройки и подложки сохранятся.",
-
-            [
-
-                [
-
-                    ("✅ Да", "reset_confirm"),
-
-                    (
-
-                        "❌ Отмена",
-
-                        "preview"
-
-                        if has_points(s)
-
-                        else "main",
-
-                    ),
-
-                ]
-
-            ],
-
-        )
-
-    elif action == "reset_confirm":
-
-        s.clear()
-
-        s.update(new_session(uid))
-
-        await show_main(context, s)
-
-    elif action == "format":
-
-        await show_format(context, s)
-
-    elif action.startswith("fmt_"):
-
-        mode = action[4:]
-
-        if mode not in (
-
-            "ixyz",
-
-            "ixy",
-
-            "xyz",
-
-            "xy",
-
-        ):
-
-            raise ValueError(
-                "Неверный формат."
-            )
-
-        s["format"] = mode
-
-        result = await run_job(
-
-            "parse",
-
-            s,
-
-            context,
-
-        )
-
-        s["points_path"] = result["path"]
-
-        s["count"] = result["stats"]["count"]
-
-        s["skipped"] = result["skipped"]
-
-        s["skipped_rows"] = result["skipped_rows"]
-
-        invalidate(s)
-
-        await show_statistics(
-
-            context,
-
-            s,
-
-            result["stats"],
-
-        )
-
-    elif action == "statistics":
-
-        await show_statistics(context, s)
-
-    elif action == "settings":
-
-        await show_settings(context, s)
-
-    elif action == "defaults":
-
-        s["settings"] = DEFAULT_SETTINGS.copy()
-
-        save_settings(s)
-
-        invalidate(s)
-
-        await show_settings(context, s)
-
-    elif action.startswith("cycle_"):
-
-        key = action[6:]
-
-        options = {
-
-            "label": LABEL_NAMES,
-
-            "symbol": SYMBOL_NAMES,
-
-            "point_color": COLOR_NAMES,
-
-            "text_color": COLOR_NAMES,
-
-            "project_color": COLOR_NAMES,
-
-        }
-
-        if key not in options:
-
-            raise ValueError(
-                "Неизвестная настройка."
-            )
-
-        cfg[key] = cycle(
-
-            cfg[key],
-
-            options[key],
-
-        )
-
-        save_settings(s)
-
-        invalidate(s)
-
-        await show_settings(context, s)
-
-    elif action == "toggle_overlap":
-
-        cfg["avoid_overlap"] = not cfg["avoid_overlap"]
-
-        save_settings(s)
-
-        invalidate(s)
-
-        await show_settings(context, s)
-
-    elif action == "toggle_3d":
-
-        cfg["mode3d"] = not cfg["mode3d"]
-
-        save_settings(s)
-
-        invalidate(s)
-
-        await show_settings(context, s)
-
-    elif action == "precision":
-
-        cfg["precision"] = cycle(
-
-            cfg["precision"],
-
-            [0, 1, 2, 3, 4],
-
-        )
-
-        save_settings(s)
-
-        invalidate(s)
-
-        await show_settings(context, s)
-
-    elif action in (
-
-        "swap",
-
-        "settings_swap",
-
-        "stats_swap",
-
-    ):
-
-        cfg["swap_xy"] = not cfg["swap_xy"]
-
-        save_settings(s)
-
-        invalidate(s)
-
-        save_session(s)
-
-        if action == "settings_swap":
-
-            await show_settings(context, s)
-
-        elif action == "stats_swap":
-
-            await show_statistics(context, s)
-
-        else:
-
-            await show_preview(context, s)
-
-    elif action == "sizes":
-
-        await screen(
-
-            context,
-
-            s,
-
-            "sizes",
-
-            "📐 <b>Размеры оформления</b>\n\n"
-
-            "Крест / высота текста в метрах.\n\n"
-
-            "Для масштаба используется крест 4 мм "
-
-            "и текст 2.5 мм на бумаге.\n\n"
-
-            "Масштаб относится к оформлению модели, "
-
-            "а не к масштабу печати PDF.",
-
-            sizes_rows(),
-
-        )
-
-    elif action.startswith("size_"):
-
-        value = action[5:]
-
-        if value not in (
-
-            "auto",
-
-            "50",
-
-            "100",
-
-            "200",
-
-            "500",
-
-            "1000",
-
-        ):
-
-            raise ValueError(
-                "Неверный масштаб."
-            )
-
-        cfg["scale"] = value
-
-        save_settings(s)
-
-        invalidate(s)
-
-        save_session(s)
-
-        if has_points(s):
-
-            await show_preview(context, s)
-
-        else:
-
-            await show_settings(context, s)
-
-    elif action.startswith("preset_"):
-
-        presets = {
-
-            "preset_04": (0.4, 0.3),
-
-            "preset_06": (0.6, 0.4),
-
-            "preset_08": (0.8, 0.5),
-
-            "preset_12": (1.2, 0.75),
-
-        }
-
-        if action not in presets:
-
-            raise ValueError(
-                "Неверный размер."
-            )
-
-        cfg["cross"], cfg["height"] = presets[action]
-
-        cfg["scale"] = "manual"
-
-        save_settings(s)
-
-        invalidate(s)
-
-        save_session(s)
-
-        if has_points(s):
-
-            await show_preview(context, s)
-
-        else:
-
-            await show_settings(context, s)
-
-    elif action == "custom_size":
-
-        await screen(
-
-            context,
-
-            s,
-
-            "custom_size",
-
-            "✏️ Введите крест и высоту текста в метрах.\n\n"
-
-            "Пример: <code>0.55 0.35</code>",
-
-            back_rows("sizes"),
-
-        )
-
-    elif action == "txt_units":
-
-        s["unit_return"] = s["screen"]
-
-        await show_units(context, s, "txt")
-
-    elif action.startswith("tu_"):
-
-        unit = action[3:]
-
-        if unit not in ("m", "cm", "mm"):
-
-            raise ValueError(
-                "Некорректные единицы."
-            )
-
-        cfg["txt_unit"] = unit
-
-        save_settings(s)
-
-        invalidate(s)
-
-        save_session(s)
-
-        if s.get("unit_return") == "format":
-
-            await show_format(context, s)
-
-        elif has_points(s):
-
-            await show_statistics(context, s)
-
-        else:
-
-            await show_settings(context, s)
-
-    elif action == "dxf_units":
-
-        await show_units(context, s, "dxf")
-
-    elif action.startswith("du_"):
-
-        code = action[3:]
-
-        if code not in ("m", "cm", "mm"):
-
-            raise ValueError(
-                "Некорректные единицы."
-            )
-
-        s["dxf_unit"] = code
-
-        invalidate(s)
-
-        save_session(s)
-
-        await show_preview(context, s)
-
-    elif action == "preview":
-
-        await show_preview(context, s)
-
-    elif action == "zoom":
-
-        cfg["zoom"] = not cfg["zoom"]
-
-        save_settings(s)
-
-        await show_preview(context, s)
-
-    elif action == "report":
-
-        await show_report(context, s)
-
-    elif action == "recheck":
-
-        s.pop("report", None)
-
-        await show_preview(context, s)
-
-    elif action == "underlay":
-
-        await screen(
-
-            context,
-
-            s,
-
-            "underlay",
-
-            "📂 <b>Проектная подложка</b>\n\n"
-
-            "Выберите сохранённую подложку "
-
-            "или загрузите новый DXF.",
-
-            memory_rows(s),
-
-        )
-
-    elif action == "upload_dxf":
-
-        await screen(
-
-            context,
-
-            s,
-
-            "upload_dxf",
-
-            "📤 Пришлите DXF или ZIP с одним DXF.\n\n"
-
-            "DXF напрямую — до 20 МБ.\n"
-
-            "ZIP — до 19 МБ.\n"
-
-            "DXF после распаковки — до 30 МБ.",
-
-            back_rows("underlay"),
-
-        )
-
-    elif action == "remove":
-
-        remove_underlay(s)
-
-        save_session(s)
-
-        await show_preview(context, s)
-
-    elif action == "shift":
-
-        dx, dy = s["shift"]
-
-        await screen(
-
-            context,
-
-            s,
-
-            "shift",
-
-            "✏️ <b>Полный сдвиг подложки</b>\n\n"
-
-            f"Сейчас: <code>{dx:.3f} {dy:.3f}</code>\n\n"
-
-            "Введите X0 Y0 в метрах AutoCAD.\n"
-
-            "Предыдущий сдвиг заменяется новым.\n\n"
-
-            "Пример: <code>615000 1234000</code>",
-
-            back_rows("preview"),
-
-        )
-
-    elif action == "angle":
-
-        await screen(
-
-            context,
-
-            s,
-
-            "angle",
-
-            "🔃 <b>Поворот подложки</b>\n\n"
-
-            "Введите полный угол в градусах.\n"
-
-            "Положительный — против часовой стрелки.\n"
-
-            "Центр поворота — начало координат DXF.\n"
-
-            "Сдвиг применяется после поворота.\n\n"
-
-            "Пример: <code>35.25</code>",
-
-            back_rows("preview"),
-
-        )
-
-    elif action == "control":
-
-        await screen(
-
-            context,
-
-            s,
-
-            "control",
-
-            "🎯 <b>Совмещение по контрольным точкам</b>\n\n"
-
-            "Все значения в метрах AutoCAD.\n"
-
-            "Исходные координаты DXF — без предыдущего "
-
-            "поворота и сдвига.\n\n"
-
-            "<b>Одна точка — сдвиг:</b>\n"
-
-            "<code>Xд Yд Xц Yц</code>\n\n"
-
-            "<b>Две точки — сдвиг и поворот:</b>\n"
-
-            "<code>Xд1 Yд1 Xц1 Yц1\n"
-
-            "Xд2 Yд2 Xц2 Yц2</code>\n\n"
-
-            "д — исходная подложка.\n"
-
-            "ц — целевое положение.\n\n"
-
-            "Преобразование полностью заменяет старое.",
-
-            back_rows("preview"),
-
-        )
-
-    elif action == "control_apply":
-
-        pending = s.pop(
-
-            "pending_control",
-
-            None,
-
-        )
-
-        if not pending:
-
-            raise ValueError(
-                "Нет рассчитанных параметров."
-            )
-
-        s["shift"] = pending["shift"]
-
-        s["angle"] = pending["angle"]
-
-        invalidate(s)
-
-        save_session(s)
-
-        await show_preview(context, s)
-
-    elif action == "create":
-
-        r = s.get("report")
-
-        if has_underlay(s) and (
-
-            not r
-
-            or not r["ok"]
-
-            or r["skipped"] > 0
-
-        ):
-
-            await screen(
-
-                context,
-
-                s,
-
-                "create_confirm",
-
-                "⚠️ Есть предупреждение о совмещении "
-
-                "или пропущенной геометрии.\n\n"
-
-                "Создать файлы как есть?",
-
-                [
-
-                    [
-
-                        ("✅ Создать", "create_force"),
-
-                        ("⬅️ Назад", "preview"),
-
-                    ]
-
-                ],
-
-            )
-
-        else:
-
-            await create_files(context, s)
-
-    elif action == "create_force":
-
-        await create_files(context, s)
-
-    elif action == "retry_pdf":
-
-        await make_pdf(context, s)
-
-        await show_done(context, s)
-
-    elif action == "done":
-
-        await show_done(context, s)
-
-    elif action == "memory":
-
-        await show_memory(context, s)
-
-    elif action.startswith("load_"):
-
-        slot = int(action.split("_")[1])
-
-        await load_slot(context, s, slot)
-
-    elif action == "save_underlay":
-
-        memory = load_memory(uid)
-
-        rows = []
-
-        for slot in range(1, MEMORY_SLOTS + 1):
-
-            title = (
-
-                memory[slot]["name"][:30]
-
-                if slot in memory
-
-                else "Свободно"
-
-            )
-
-            rows.append(
-
-                [
-
-                    (
-
-                        f"{slot}: {title}",
-
-                        f"save_{slot}",
-
-                    )
-
-                ]
-
-            )
-
-        rows.append(
-
-            [
-
-                ("⬅️ Назад", "done"),
-
-            ]
-
-        )
-
-        await screen(
-
-            context,
-
-            s,
-
-            "save_underlay",
-
-            "💾 Выберите слот.\n"
-
-            "Занятый слот будет заменён.",
-
-            rows,
-
-        )
-
-    elif action.startswith("save_"):
-
-        slot = int(action.split("_")[1])
-
-        await save_slot(context, s, slot)
-
-    elif action == "email":
-
-        output_files(s)
-
-        if not SMTP_HOST:
-
-            raise ValueError(
-                "SMTP не настроен."
-            )
-
-        await screen(
-
-            context,
-
-            s,
-
-            "email",
-
-            "📧 Введите адрес электронной почты.",
-
-            back_rows("done"),
-
-        )
-
-    elif action == "email_send":
-
-        address = s.get("email_target")
-
-        if not address:
-
-            raise ValueError(
-                "Получатель не указан."
-            )
-
-        if time.time() - s.get("last_email", 0) < 30:
-
-            raise ValueError(
-                "Подождите 30 секунд между отправками."
-            )
-
-        s["last_email"] = time.time()
-
-        save_session(s)
-
-        await asyncio.to_thread(
-
-            send_email,
-
-            address,
-
-            output_files(s),
-
-        )
-
-        s.pop("email_target", None)
-
-        await screen(
-
-            context,
-
-            s,
-
-            "done",
-
-            f"✅ Почтовый сервер принял сообщение.\n"
-
-            f"Получатель: {h(address)}",
-
-            done_rows(s),
-
-        )
-
-    elif action == "max":
-
-        output_files(s)
-
-        if not MAX_BOT_TOKEN:
-
-            raise ValueError(
-                "MAX не настроен."
-            )
-
-        await screen(
-
-            context,
-
-            s,
-
-            "max",
-
-            "📱 Введите числовой user_id MAX.",
-
-            back_rows("done"),
-
-        )
-
-    else:
-
-        await show_main(context, s)
-
-
-# ============================================================
-# КОМАНДЫ TELEGRAM
-# ============================================================
-
-async def show_memory(context, s):
-
-    memory = load_memory(s["uid"])
-
-    lines = [
-
-        "💾 <b>Память подложек</b>",
-
-        "",
-
-    ]
-
-    for slot in range(1, MEMORY_SLOTS + 1):
-
-        if slot in memory:
-
-            item = memory[slot]
-
-            lines.append(
-
-                f"{slot}. {h(item['name'])} "
-
-                f"({h(item.get('saved', '')[:10])})"
-
-            )
-
-        else:
-
-            lines.append(
-
-                f"{slot}. Свободно"
-
-            )
-
-    await screen(
-
-        context,
-
-        s,
-
-        "memory",
-
-        "\n".join(lines),
-
-        (
-
-            memory_rows(s)
-
-            if has_points(s)
-
-            else main_rows(s)
-
-        ),
-
-    )
-
-
-async def show_list(context, s):
-
-    folder = user_dir(s["uid"]) / "out"
-
-    files = sorted(
-
-        [
-
-            p for p in folder.iterdir()
-
-            if p.is_file()
-
-            and p.suffix.lower() in (".pdf", ".dxf")
-
-        ],
-
-        key=lambda p: p.stat().st_mtime,
-
-        reverse=True,
-
-    )[:20]
-
-    if files:
-
-        text = (
-
-            "📁 <b>Последние файлы</b>\n\n"
-
-            + "\n".join(
-
-                f"• <code>{h(p.name)}</code>"
-
-                for p in files
-
-            )
-
-        )
-
-    else:
-
-        text = "Готовых файлов пока нет."
-
-    await screen(
-
-        context,
-
-        s,
-
-        "list",
-
-        text,
-
-        main_rows(s),
-
-    )
-
-
-async def resume(context, s):
-
-    if s["screen"] == "format" and s.get("txt_path"):
-
-        await show_format(context, s)
-
-    elif s["screen"] == "done" and s.get("last_dxf"):
-
-        await show_done(context, s)
-
-    elif s["screen"] == "settings":
-
-        await show_settings(context, s)
-
-    elif has_points(s):
-
-        await show_preview(context, s)
-
-    else:
-
-        await show_main(context, s)
-
-
-async def handle_command(update, context, s):
-
-    command = (
-
-        update.message.text
-
-        .split()[0]
-
-        .split("@")[0]
-
-        .lower()
-
-    )
-
-    if command == "/start":
-
-        await show_main(context, s)
-
-    elif command == "/resume":
-
-        await resume(context, s)
-
-    elif command == "/settings":
-
-        await show_settings(context, s)
-
-    elif command == "/memory":
-
-        await show_memory(context, s)
-
-    elif command == "/list":
-
-        await show_list(context, s)
-
-    elif command == "/cancel":
-
+async def command(u, s, cmd):
+    if cmd == "/cancel":
         uid = s["uid"]
-
         s.clear()
-
-        s.update(new_session(uid))
-
-        await screen(
-
-            context,
-
-            s,
-
-            "main",
-
-            "Сессия сброшена.\n"
-
-            "Настройки и подложки сохранены.",
-
-            main_rows(s),
-
-        )
-
-
-# ============================================================
-# ДИАГНОСТИКА
-# ============================================================
-
-async def cmd_status(update, context):
-
-    if update.effective_chat.type != "private":
-
-        return
-
-    uid = update.effective_user.id
-
-    if not ADMIN_ID or uid != ADMIN_ID:
-
-        await update.message.reply_text(
-
-            "⛔ Команда доступна только администратору."
-
-        )
-
-        return
-
-    info = memory_info()
-
-    lines = [
-
-        "🖥 СОСТОЯНИЕ СЕРВЕРА",
-
-        "",
-
-        "💾 Оперативная память",
-
-        f"Источник: {info['source']}",
-
-        f"Используется: {info['used']} МБ",
-
-        f"Лимит: {info['limit']} МБ",
-
-        f"Основной бот: {info['main']} МБ",
-
-        f"Лимит обработки: {WORKER_RAM_MB} МБ",
-
-        "",
-
-        "📂 Хранилище",
-
-        f"Свободно: {info['disk']} МБ",
-
-        "",
-
-        "⏳ Обработка",
-
-        f"В очереди: {len(WAITING_USERS)}",
-
-        f"Активных заданий: {int(ACTIVE_USER is not None)}",
-
-        f"Всего операций: {JOB_COUNT}",
-
-        f"Ошибок: {JOB_ERRORS}",
-
-    ]
-
-    if LAST_JOB:
-
-        lines.extend(
-
-            [
-
-                "",
-
-                "📊 Последняя операция",
-
-                f"Тип: {LAST_JOB['action']}",
-
-                f"Измеренный пик RAM: {LAST_JOB['peak']} МБ",
-
-                f"Время: {LAST_JOB['duration']} сек.",
-
-                (
-
-                    "✅ Успешно"
-
-                    if LAST_JOB["success"]
-
-                    else "⚠️ Ошибка"
-
-                ),
-
-            ]
-
-        )
-
-    if info["source"] == "Процессы текущего бота":
-
-        lines.extend(
-
-            [
-
-                "",
-
-                "⚠️ Общая память второго бота недоступна.",
-
-            ]
-
-        )
-
-    await update.message.reply_text(
-
-        "\n".join(lines)
-
+        s.update(fresh(uid))
+        await say(u, "Сессия сброшена.\nНастройки и подложки сохранены.")
+
+    if cmd == "/resume":
+        if outputs(s):
+            return await show(u, s, "done")
+        if active_points(s):
+            return await show(u, s, "stats")
+        if exists(s, s.get("txt_path")):
+            return await show(u, s, "format")
+
+    if cmd == "/list":
+        files = sorted(
+            (p for p in (root(s["uid"]) / "out").iterdir()
+             if p.is_file() and p.suffix.lower() in (".dxf", ".pdf")),
+            key=lambda p: p.stat().st_mtime, reverse=True,
+        )[:20]
+
+        await say(u, "\n".join(
+            f"{p.name} — {p.stat().st_size / MB:.2f} МБ" for p in files
+        ) or "Готовых файлов пока нет.")
+
+    page = {"/settings": "settings", "/memory": "memory"}.get(cmd, "main")
+    return await show(u, s, page)
+
+
+async def status(u):
+    used, limit, source = memory()
+
+    await say(
+        u, f"🖥 GEO BOT {VERSION}\n\n"
+        f"RAM: {used:.0f} / {limit:.0f} МБ\n"
+        f"Источник: {source}\nWorker: {WORK_RAM} МБ\n"
+        f"Порог остановки: {STOP_RAM} МБ\n"
+        f"Свободно на диске: {shutil.disk_usage(WORK).free / MB:.0f} МБ\n\n"
+        f"Обработка: {yes(ACTIVE is not None)}\n"
+        f"Очередь: {len(WAITING)} / {QUEUE}\n"
+        f"Выполнено: {COUNT}\nОшибок: {ERRORS}\n\n"
+        f"Последняя операция:\n{LAST}",
     )
 
 
-async def cmd_stop(update, context):
-
-    if update.effective_chat.type != "private":
-
+async def dispatch(u, context):
+    if not u.effective_user or not u.effective_chat:
+        return
+    if u.effective_chat.type != "private" or not u.effective_message:
         return
 
-    uid = update.effective_user.id
+    uid = u.effective_user.id
+    q, msg = u.callback_query, u.effective_message
+    text = (msg.text or "").strip()
+    cmd = text.split()[0].split("@")[0].lower() if text.startswith("/") and not q else ""
 
-    waiting = any(
+    if ALLOWED and uid not in ALLOWED and uid != ADMIN:
+        if q:
+            return await q.answer("Нет доступа.", show_alert=True)
+        return await say(u, "Доступ ограничен.")
 
-        ticket["uid"] == uid
+    if cmd == "/status":
+        if ADMIN and uid == ADMIN:
+            return await status(u)
+        return await say(u, "Команда администратора.")
 
-        for ticket in WAITING_USERS
+    if cmd == "/stop":
+        if uid in WAITING or uid == ACTIVE or LOCKS[uid].locked():
+            CANCEL.add(uid)
+            return await say(u, "🛑 Запрошена остановка обработки.")
+        return await say(u, "Активных задач нет.")
 
-    )
-
-    if uid == ACTIVE_USER or waiting:
-
-        CANCELLED.add(uid)
-
-        await update.message.reply_text(
-
-            "⏹ Запрошена остановка обработки."
-
-        )
-
-    else:
-
-        await update.message.reply_text(
-
-            "У вас нет активных заданий."
-
-        )
-
-
-# ============================================================
-# ДИСПЕТЧЕР СООБЩЕНИЙ
-# ============================================================
-
-async def dispatch(update, context):
-
-    user = update.effective_user
-
-    chat = update.effective_chat
-
-    if not user or not chat:
-
-        return
-
-    uid = user.id
-
-    query = update.callback_query
-
-    if chat.type != "private":
-
-        if query:
-
-            await query.answer(
-
-                "Используйте личные сообщения.",
-
-                show_alert=True,
-
-            )
-
-        return
-
-    if ALLOWED_USERS and uid not in ALLOWED_USERS:
-
-        if query:
-
-            await query.answer(
-
-                "Нет доступа.",
-
-                show_alert=True,
-
-            )
-
-        elif update.message:
-
-            await update.message.reply_text(
-
-                "⛔ Доступ ограничен."
-
-            )
-
-        return
-
-    lock = USER_LOCKS.setdefault(
-
-        uid,
-
-        asyncio.Lock(),
-
-    )
+    lock = LOCKS[uid]
 
     if lock.locked():
-
-        if query:
-
-            await query.answer(
-
-                "⏳ Предыдущая операция выполняется."
-
-            )
-
-        elif update.message:
-
-            await update.message.reply_text(
-
-                "⏳ Дождитесь завершения операции.\n"
-
-                "/stop — остановить обработку."
-
-            )
-
-        return
+        if q:
+            return await q.answer("Операция ещё выполняется.", show_alert=True)
+        return await say(u, "⏳ Дождитесь окончания или отправьте /stop.")
 
     async with lock:
-
-        s = load_session(uid)
+        CANCEL.discard(uid)
+        s = session(uid)
 
         try:
+            if q:
+                revision, sep, data = (q.data or "").partition(":")
 
-            if query:
-
-                data = query.data or ""
-
-                if ":" not in data:
-
-                    await query.answer(
-
-                        "Кнопка устарела.",
-
-                        show_alert=True,
-
+                if not sep or revision != s.get("rev"):
+                    return await q.answer(
+                        "Меню устарело. Используйте /resume.", show_alert=True
                     )
 
-                    return
-
-                rev, action = data.split(":", 1)
-
-                if rev != s.get("rev"):
-
-                    await query.answer(
-
-                        "Это старое меню. "
-
-                        "Используйте последнее сообщение.",
-
-                        show_alert=True,
-
-                    )
-
-                    return
-
-                await query.answer()
-
-                await handle_action(
-
-                    action,
-
-                    context,
-
-                    s,
-
-                )
-
-            elif update.message.document:
-
-                await handle_document(
-
-                    update,
-
-                    context,
-
-                    s,
-
-                )
-
-            elif update.message.text:
-
-                if update.message.text.startswith("/"):
-
-                    await handle_command(
-
-                        update,
-
-                        context,
-
-                        s,
-
-                    )
-
-                else:
-
-                    await handle_text(
-
-                        update,
-
-                        context,
-
-                        s,
-
-                    )
-
-        except ValueError as exc:
-
-            logger.warning(
-
-                "User operation error: %s",
-
-                exc,
-
-            )
-
-            saved = load_session(uid)
-
-            rows = []
-
-            if has_points(saved):
-
-                rows.append(
-
-                    [
-
-                        ("🔄 Повторить превью", "preview"),
-
-                        ("📂 Подложка", "underlay"),
-
-                    ]
-
-                )
-
-            if has_underlay(saved):
-
-                rows.append(
-
-                    [
-
-                        ("❌ Убрать подложку", "remove"),
-
-                    ]
-
-                )
-
-            if saved.get("last_dxf"):
-
-                rows.append(
-
-                    [
-
-                        ("📁 Результат", "done"),
-
-                    ]
-
-                )
-
-            rows.append(
-
-                [
-
-                    ("🏠 Главное меню", "main"),
-
-                ]
-
-            )
-
-            await context.bot.send_message(
-
-                uid,
-
-                f"⚠️ {h(str(exc)[:700])}\n\n"
-
-                "Исправьте данные или выберите действие.",
-
-                parse_mode=ParseMode.HTML,
-
-                reply_markup=keyboard(
-
-                    saved,
-
-                    rows,
-
-                ),
-
-            )
+                await q.answer()
+                return await action(u, s, data)
+
+            if cmd:
+                return await command(u, s, cmd)
+            if msg.document:
+                return await receive(u, s)
+            if text:
+                return await text_input(u, s, text)
+
+            await say(u, "Отправьте TXT, DXF или ZIP.")
+
+        except GeoError as exc:
+            await say(u, f"⚠️ {exc}")
 
         except Exception:
+            log.exception("Ошибка пользователя %s", uid)
+            await say(u, "❌ Ошибка обработки. Используйте /resume или /start.")
 
-            logger.exception(
-
-                "Unhandled Telegram operation error"
-
-            )
-
-            saved = load_session(uid)
-
-            await context.bot.send_message(
-
-                uid,
-
-                "⚠️ Не удалось выполнить операцию.\n\n"
-
-                "Используйте /resume для продолжения "
-
-                "или /start для возврата в меню.",
-
-                reply_markup=keyboard(
-
-                    saved,
-
-                    main_rows(saved),
-
-                ),
-
-            )
+        finally:
+            CANCEL.discard(uid)
 
 
 # ============================================================
-# АВТОМАТИЧЕСКАЯ ОЧИСТКА
+# ОЧИСТКА ФАЙЛОВ
 # ============================================================
 
-def cleanup_user(uid):
-
-    folder = user_dir(uid)
-
+def clean(p):
     now = time.time()
+    session_file = p / "session.json"
+    s = read(session_file, {})
 
-    session_path = folder / "session.json"
+    if not isinstance(s, dict):
+        s = {}
 
-    s = read_json(
+    protected = set()
 
-        session_path,
-
-        {},
-
-    )
-
-    active = set()
-
-    if (
-
-        now - s.get("updated", 0)
-
-        <= SESSION_DAYS * 86400
-
-    ):
-
-        for key in (
-
-            "txt_path",
-
-            "points_path",
-
-            "underlay_path",
-
-            "last_dxf",
-
-            "last_pdf",
-
-        ):
-
-            value = s.get(key)
-
-            if value:
-
-                active.add(
-
-                    Path(value).resolve()
-
-                )
-
+    if now - s.get("updated", 0) < SESSION_LIFE:
+        for key in ("txt_path", "points_path", "underlay_path",
+                    "last_dxf", "last_pdf"):
+            if s.get(key):
+                protected.add(Path(s[key]).resolve())
     else:
+        session_file.unlink(missing_ok=True)
 
-        session_path.unlink(
+    for folder, age in (("temp", 3600), ("in", 86400), ("out", OUTPUT_LIFE)):
+        directory = p / folder
+        if not directory.is_dir():
+            continue
 
-            missing_ok=True
-
-        )
-
-    rules = {
-
-        "temp": 3600,
-
-        "in": 86400,
-
-        "out": OUTPUT_DAYS * 86400,
-
-    }
-
-    for name, lifetime in rules.items():
-
-        for path in (folder / name).iterdir():
-
+        for f in directory.iterdir():
             try:
-
-                if not path.is_file():
-
-                    continue
-
-                if path.resolve() in active:
-
-                    continue
-
-                if (
-
-                    now - path.stat().st_mtime
-
-                    > lifetime
-
-                ):
-
-                    path.unlink(
-
-                        missing_ok=True
-
-                    )
-
+                if (f.is_file() and f.resolve() not in protected
+                        and now - f.stat().st_mtime > age):
+                    f.unlink(missing_ok=True)
             except OSError:
-
-                logger.warning(
-
-                    "Cleanup failed: %s",
-
-                    path.name,
-
-                )
+                pass
 
 
-async def cleanup_loop():
-
+async def cleanup():
     while True:
-
         try:
-
-            for folder in WORK_DIR.glob("user_*"):
-
-                if not folder.is_dir():
-
+            for p in WORK.glob("user_*"):
+                if not p.is_dir() or not p.name[5:].isdigit():
                     continue
 
-                try:
-
-                    uid = int(
-
-                        folder.name.split("_", 1)[1]
-
-                    )
-
-                except ValueError:
-
-                    continue
-
-                lock = USER_LOCKS.setdefault(
-
-                    uid,
-
-                    asyncio.Lock(),
-
-                )
-
-                if lock.locked():
-
-                    continue
-
-                async with lock:
-
-                    await asyncio.to_thread(
-
-                        cleanup_user,
-
-                        uid,
-
-                    )
+                lock = LOCKS[int(p.name[5:])]
+                if not lock.locked():
+                    async with lock:
+                        await asyncio.to_thread(clean, p)
 
         except asyncio.CancelledError:
-
             raise
-
         except Exception:
-
-            logger.exception(
-
-                "Background cleanup error"
-
-            )
+            log.exception("Ошибка очистки")
 
         await asyncio.sleep(3600)
 
 
 # ============================================================
-# ЗАПУСК TELEGRAM
+# ЗАПУСК
 # ============================================================
 
-async def post_init(application):
+async def startup(app):
+    commands = {
+        "start": "Главное меню",
+        "resume": "Продолжить работу",
+        "settings": "Настройки",
+        "memory": "Сохранённые подложки",
+        "list": "Последние файлы",
+        "cancel": "Сбросить сессию",
+        "stop": "Остановить обработку",
+    }
 
-    application.bot_data["cleanup_task"] = (
-
-        asyncio.create_task(
-
-            cleanup_loop()
-
+    try:
+        await app.bot.set_my_commands(
+            [BotCommand(k, v) for k, v in commands.items()]
         )
 
-    )
+        if os.getenv("RESET_MENU", "1") == "1":
+            await app.bot.set_chat_menu_button(
+                menu_button=MenuButtonCommands()
+            )
+            if ADMIN:
+                try:
+                    await app.bot.set_chat_menu_button(
+                        chat_id=ADMIN, menu_button=MenuButtonCommands()
+                    )
+                except Exception:
+                    log.warning("Не удалось изменить меню администратора.")
 
-    await application.bot.set_my_commands(
+    except Exception:
+        log.exception("Ошибка установки меню Telegram")
 
-        [
-
-            ("start", "Главное меню"),
-
-            ("resume", "Продолжить работу"),
-
-            ("settings", "Настройки"),
-
-            ("memory", "Память подложек"),
-
-            ("list", "Готовые файлы"),
-
-            ("stop", "Остановить обработку"),
-
-            ("cancel", "Сбросить сессию"),
-
-        ]
-
-    )
-
-    info = memory_info()
-
-    logger.info(
-
-        "Bot started. RAM %.1f MB. Source: %s",
-
-        info["used"],
-
-        info["source"],
-
-    )
+    app.bot_data["cleanup"] = asyncio.create_task(cleanup())
+    log.info("GEO BOT %s запущен", VERSION)
 
 
-async def post_shutdown(application):
-
-    task = application.bot_data.get(
-
-        "cleanup_task"
-
-    )
-
+async def shutdown(app):
+    task = app.bot_data.get("cleanup")
     if task:
-
         task.cancel()
-
-        try:
-
-            await task
-
-        except asyncio.CancelledError:
-
-            pass
+        await asyncio.gather(task, return_exceptions=True)
 
 
-async def on_error(update, context):
+async def error_handler(update, context):
+    from telegram.error import Conflict
 
-    logger.error(
+    exc = context.error
 
-        "Telegram application error",
+    if isinstance(exc, Conflict):
+        log.error("Конфликт Telegram: другой процесс использует этот токен.")
+        return
 
-        exc_info=context.error,
+    log.error("Ошибка Telegram", exc_info=(type(exc), exc, exc.__traceback__))
 
-    )
+
+def instance_lock():
+    global INSTANCE
+
+    try:
+        import fcntl
+    except ImportError:
+        log.warning("Блокировка экземпляра недоступна.")
+        return
+
+    INSTANCE = (WORK / ".geo_bot.lock").open("a+")
+
+    try:
+        fcntl.flock(INSTANCE.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit("Бот уже запущен в данном каталоге.")
 
 
 def main():
+    if not TOKEN or TOKEN.startswith(("ВАШ_", "ВСТАВЬ")):
+        raise SystemExit("Не указан BOT_TOKEN.")
 
-    if not BOT_TOKEN:
+    instance_lock()
 
-        raise SystemExit(
-
-            "Не задана переменная BOT_TOKEN."
-
-        )
-
-    if not (
-
-        0 < START_RAM_MB
-
-        < STOP_RAM_MB
-
-        < TOTAL_RAM_MB
-
-    ):
-
-        raise SystemExit(
-
-            "Некорректная конфигурация RAM."
-
-        )
-
-    application = (
-
+    app = (
         Application.builder()
-
-        .token(BOT_TOKEN)
-
+        .token(TOKEN)
         .concurrent_updates(12)
-
-        .post_init(post_init)
-
-        .post_shutdown(post_shutdown)
-
+        .connect_timeout(30)
+        .read_timeout(60)
+        .write_timeout(120)
+        .post_init(startup)
+        .post_shutdown(shutdown)
         .build()
-
     )
 
-    application.add_handler(
+    app.add_handler(TypeHandler(Update, dispatch))
+    app.add_error_handler(error_handler)
 
-        CommandHandler(
-
-            "status",
-
-            cmd_status,
-
-        )
-
-    )
-
-    application.add_handler(
-
-        CommandHandler(
-
-            "stop",
-
-            cmd_stop,
-
-        )
-
-    )
-
-    application.add_handler(
-
-        CommandHandler(
-
-            [
-
-                "start",
-
-                "resume",
-
-                "settings",
-
-                "memory",
-
-                "list",
-
-                "cancel",
-
-            ],
-
-            dispatch,
-
-        )
-
-    )
-
-    application.add_handler(
-
-        CallbackQueryHandler(dispatch)
-
-    )
-
-    application.add_handler(
-
-        MessageHandler(
-
-            filters.Document.ALL,
-
-            dispatch,
-
-        )
-
-    )
-
-    application.add_handler(
-
-        MessageHandler(
-
-            filters.TEXT & ~filters.COMMAND,
-
-            dispatch,
-
-        )
-
-    )
-
-    application.add_error_handler(
-
-        on_error
-
-    )
-
-    logger.info(
-
-        "GEO BOT 3.0 | Python %s | Worker RAM %s MB",
-
-        sys.version.split()[0],
-
-        WORKER_RAM_MB,
-
-    )
-
-    application.run_polling(
-
-        allowed_updates=[
-
-            "message",
-
-            "callback_query",
-
-        ],
-
+    app.run_polling(
+        allowed_updates=["message", "callback_query"],
+        timeout=30,
         drop_pending_updates=False,
-
     )
+
+
+# ============================================================
+# САМОПРОВЕРКА
+# ============================================================
+
+def self_test():
+    source = [
+        "0,9505.1690,2865.1403,169.0364,,,,,,,,,",
+        "1,9500.9927,2867.6485,167.6719,,,,,,,,,",
+        "2,9500.9936,2867.6472,170.4933,,,,,,,,,",
+        "3,9500.6330,2867.2183,170.5290,,,,,,,,,",
+        "4,9500.6311,2867.2189,167.9147,,,,,,,,,",
+        "5,9500.8444,2866.8646,167.9905,,,,,,,,,",
+        "6,9500.8416,2866.8654,170.4121,,,,,,,,,",
+        "7,9501.7138,2866.1346,170.6000,,,,,,,,,",
+    ]
+
+    pts = [point(split_line(row), "ixyz", i + 1)
+           for i, row in enumerate(source)]
+
+    assert len(pts) == 8
+    assert pts[0] == ["0", 9505.169, 2865.1403, 169.0364]
+    assert statistics(pts)["z"] == [167.6719, 170.6]
+
+    cases = [
+        ("1;9505,169;2865,1403;169,0364;;;", "ixyz"),
+        ("1 9505.169 2865.1403 169.0364", "ixyz"),
+        ("1\t9505.169\t2865.1403\t169.0364", "ixyz"),
+        ("T1,9505.169,2865.1403,169.0364,ST", "ixyz"),
+        ("9505.169 2865.1403 169.0364", "xyz"),
+        ("9505.169 2865.1403", "xy"),
+        ("1 9505.169 2865.1403", "ixy"),
+        ("1 9505,169 2865,1403 169,0364", "ixyz"),
+    ]
+
+    for line, fmt in cases:
+        p = point(split_line(line), fmt, 1)
+        assert abs(p[1] - 9505.169) < 1e-8
+        assert abs(p[2] - 2865.1403) < 1e-8
+
+    try:
+        point(split_line("1,9505.169,,169.0364"), "ixyz", 1)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Принята пустая координата.")
+
+    d = control([0, 0, 10, 20, 1, 0, 10, 21])
+    assert abs(d["angle"] - 90) < 1e-8
+    assert abs(d["shift"][0] - 10) < 1e-8
+    assert abs(d["shift"][1] - 20) < 1e-8
+
+    print(f"GEO BOT {VERSION}")
+    print("Точки пользователя: 8 — OK")
+    print("Номер точки 0 — OK")
+    print("Пустые столбцы — OK")
+    print("Высотные отметки — OK")
+    print("Дополнительные форматы TXT — OK")
+    print("Контрольные точки — OK")
+    print("Базовая самопроверка завершена.")
 
 
 if __name__ == "__main__":
-
-    if IS_WORKER:
-
+    if WORKER:
         worker_main()
-
+    elif "--self-test" in sys.argv:
+        self_test()
     else:
-
         main()
